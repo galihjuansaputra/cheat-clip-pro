@@ -943,6 +943,7 @@ def download_clip_segment(
                         f for f in d.iterdir()
                         if f.is_file() and f.suffix.lower() in [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"]
                         and "_clip_" not in f.name and not f.name.startswith("yt_audio_") and not f.name.startswith("twitch_audio_")
+                        and not f.name.startswith("clip_bahan_") and not f.name.startswith("slice_")
                     ])
 
             clean_lower = clean_base.lower()
@@ -995,7 +996,19 @@ def download_clip_segment(
             if d.exists():
                 for f in d.iterdir():
                     if f.is_file() and f.suffix.lower() in [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"]:
-                        if f.name.startswith("yt_audio_") or f.name.startswith("twitch_audio_") or "_clip_" in f.name:
+                        lower_name = f.name.lower()
+                        if (
+                            lower_name.startswith("yt_audio_")
+                            or lower_name.startswith("twitch_audio_")
+                            or lower_name.startswith("clip_bahan_")
+                            or lower_name.startswith("clip_")
+                            or lower_name.startswith("slice_")
+                            or lower_name.startswith("part_")
+                            or "_clip_" in lower_name
+                            or "_raw." in lower_name
+                            or "_title." in lower_name
+                            or "_ass." in lower_name
+                        ):
                             continue
                         if stream_id_match and stream_id_match in f.name:
                             candidate_sources.append(f)
@@ -1004,12 +1017,25 @@ def download_clip_segment(
             if cand.exists() and cand.stat().st_size > 5 * 1024 * 1024 and is_valid_mp4(cand):
                 try:
                     probe = subprocess.run(
-                        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height", "-of", "csv=p=0", str(cand)],
+                        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height:format=duration", "-of", "csv=p=0", str(cand)],
                         capture_output=True, text=True, timeout=5
                     )
-                    h = int(probe.stdout.strip()) if probe.stdout.strip().isdigit() else 0
+                    probe_lines = [l.strip() for l in probe.stdout.strip().split("\n") if l.strip()]
+                    h = 0
+                    dur = 0.0
+                    for pl in probe_lines:
+                        try:
+                            if "." in pl:
+                                dur = float(pl)
+                            elif pl.isdigit():
+                                h = int(pl)
+                        except Exception:
+                            pass
                     if h >= required_height:
-                        logger.info(f"Reusing verified HD local cached video {cand.name} (height={h}p >= {required_height}p)")
+                        if end_time and end_time > 0 and dur > 0 and dur < (end_time - 0.5):
+                            logger.info(f"Cached candidate {cand.name} duration ({dur:.1f}s) is shorter than required end time {end_time:.1f}s; skipping")
+                            continue
+                        logger.info(f"Reusing verified HD local cached video {cand.name} (height={h}p >= {required_height}p, dur={dur:.1f}s)")
                         local_source = cand
                         break
                     else:
@@ -1041,7 +1067,13 @@ def download_clip_segment(
                 output_path.unlink()
             except Exception:
                 pass
-        raise RuntimeError(f"Failed to slice video clip from source '{local_source.name}': {res.stderr or 'Corrupted video stream'}")
+        if not is_online_stream:
+            raise RuntimeError(f"Failed to slice video clip from source '{local_source.name}': {res.stderr or 'Corrupted video stream'}")
+        logger.warning(
+            f"Failed to slice video clip from local cached source '{local_source.name}': {res.stderr or 'Corrupted video stream'}. "
+            f"Falling back to direct online download stream..."
+        )
+        local_source = None
 
     t_start_fmt = format_section_time(start_time)
     t_end_fmt = format_section_time(end_time)
@@ -1542,7 +1574,19 @@ def download_full_raw_video(
             if d.exists():
                 for f in d.iterdir():
                     if f.is_file() and f.suffix.lower() in [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"]:
-                        if f.name.startswith("yt_audio_") or f.name.startswith("twitch_audio_") or "_clip_" in f.name:
+                        lower_name = f.name.lower()
+                        if (
+                            lower_name.startswith("yt_audio_")
+                            or lower_name.startswith("twitch_audio_")
+                            or lower_name.startswith("clip_bahan_")
+                            or lower_name.startswith("clip_")
+                            or lower_name.startswith("slice_")
+                            or lower_name.startswith("part_")
+                            or "_clip_" in lower_name
+                            or "_raw." in lower_name
+                            or "_title." in lower_name
+                            or "_ass." in lower_name
+                        ):
                             continue
                         if stream_id_match and stream_id_match in f.name:
                             candidate_sources.append(f)

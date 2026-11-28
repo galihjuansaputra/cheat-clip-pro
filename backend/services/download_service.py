@@ -133,7 +133,18 @@ def find_master_source_video(
             continue
         for f in d.iterdir():
             if f.is_file() and f.suffix.lower() in [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"]:
-                if f.name.startswith("yt_audio_") or f.name.startswith("twitch_audio_") or "_clip_" in f.name:
+                lower_name = f.name.lower()
+                if (
+                    lower_name.startswith("yt_audio_")
+                    or lower_name.startswith("twitch_audio_")
+                    or lower_name.startswith("clip_bahan_")
+                    or lower_name.startswith("clip_")
+                    or lower_name.startswith("slice_")
+                    or lower_name.startswith("part_")
+                    or "_clip_" in lower_name
+                    or "_raw." in lower_name
+                    or "_title." in lower_name
+                ):
                     continue
                 if safe_id in f.name and _check_cand(f):
                     return f
@@ -430,7 +441,18 @@ async def run_raw_clip_download_job(
                 if d.exists():
                     for f in d.iterdir():
                         if f.is_file() and f.suffix.lower() in [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"]:
-                            if f.name.startswith("yt_audio_") or f.name.startswith("twitch_audio_"):
+                            lower_name = f.name.lower()
+                            if (
+                                lower_name.startswith("yt_audio_")
+                                or lower_name.startswith("twitch_audio_")
+                                or lower_name.startswith("clip_bahan_")
+                                or lower_name.startswith("clip_")
+                                or lower_name.startswith("slice_")
+                                or lower_name.startswith("part_")
+                                or "_clip_" in lower_name
+                                or "_raw." in lower_name
+                                or "_title." in lower_name
+                            ):
                                 continue
                             if clean_vname and (clean_vname.lower() in f.name.lower() or f.name.lower() in clean_vname.lower()):
                                 local_candidates.append(f)
@@ -442,15 +464,28 @@ async def run_raw_clip_download_job(
 
             for candidate in local_candidates:
                 if candidate.exists() and candidate.is_file() and candidate.stat().st_size > 5 * 1024 * 1024 and is_valid_mp4(candidate):
-                    if "_clip_" not in candidate.name and candidate.name != seg_filename:
+                    if candidate.name != seg_filename:
                         try:
                             probe = subprocess.run(
-                                ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height", "-of", "csv=p=0", str(candidate)],
+                                ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height:format=duration", "-of", "csv=p=0", str(candidate)],
                                 capture_output=True, text=True, timeout=5
                             )
-                            cand_h = int(probe.stdout.strip()) if probe.stdout.strip().isdigit() else 0
+                            probe_lines = [l.strip() for l in probe.stdout.strip().split("\n") if l.strip()]
+                            cand_h = 0
+                            cand_dur = 0.0
+                            for pl in probe_lines:
+                                try:
+                                    if "." in pl:
+                                        cand_dur = float(pl)
+                                    elif pl.isdigit():
+                                        cand_h = int(pl)
+                                except Exception:
+                                    pass
                             if cand_h < required_h:
                                 logger.info(f"Skipping cached candidate {candidate.name} (height={cand_h}p < {required_h}p)")
+                                continue
+                            if end_time and end_time > 0 and cand_dur > 0 and cand_dur < (end_time - 0.5):
+                                logger.info(f"Skipping cached candidate {candidate.name} (duration {cand_dur:.1f}s < required {end_time:.1f}s)")
                                 continue
                         except Exception:
                             pass
