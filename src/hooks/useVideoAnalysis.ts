@@ -4,6 +4,15 @@ import { isGoogleDriveUrl, extractVideoId } from '../utils/urlUtils';
 import { getStoredCookies } from '../utils/cookieUtils';
 import { extractAudioFromVideoClient } from '../utils/audioExtractor';
 
+// Small deterministic hash, used to isolate cache entries per custom endpoint.
+const hashString = (value: string): string => {
+  let hash = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    hash = (hash * 31 + value.charCodeAt(i)) >>> 0;
+  }
+  return hash.toString(36);
+};
+
 interface UseVideoAnalysisOptions {
   t: any;
   sourceMode: 'youtube' | 'twitch' | 'gdrive' | 'upload';
@@ -15,10 +24,13 @@ interface UseVideoAnalysisOptions {
   setUploadedVideoInfo: (info: any) => void;
   setIsUploadingVideo: (isUploading: boolean) => void;
   apiKey: string;
-  apiProvider: 'gemini' | 'openrouter';
+  apiProvider: 'gemini' | 'openrouter' | 'openai_compatible';
   openRouterKey: string;
   openRouterModel: string;
   selectedModel: string;
+  customBaseUrl: string;
+  customApiKey: string;
+  customModel: string;
   durationPref: '15s' | '30s' | '60s' | 'auto';
   customPrompt: string;
   targetClipCount: number;
@@ -54,6 +66,9 @@ export function useVideoAnalysis({
   openRouterKey,
   openRouterModel,
   selectedModel,
+  customBaseUrl,
+  customApiKey,
+  customModel,
   durationPref,
   customPrompt,
   targetClipCount,
@@ -169,9 +184,18 @@ export function useVideoAnalysis({
         setError(t.errors.apiKeyRequired);
         return;
       }
-    } else {
+    } else if (apiProvider === 'openrouter') {
       if (!openRouterKey.trim()) {
         setError('OpenRouter API Key is required. Please paste your key in AI Engine Settings.');
+        return;
+      }
+    } else {
+      if (!/^https?:\/\/\S+$/i.test(customBaseUrl.trim())) {
+        setError(t.errors.customBaseUrlRequired);
+        return;
+      }
+      if (!customModel.trim()) {
+        setError(t.errors.customModelRequired);
         return;
       }
     }
@@ -211,6 +235,18 @@ export function useVideoAnalysis({
       : '';
     const manualSuffix = subtitlesSource === 'manual' ? '_manual' : '';
 
+    // Provider-aware model identity is used for both cache lookups and cache writes
+    // so Gemini, OpenRouter and custom OpenAI-compatible runs never collide.
+    const effectiveModel = apiProvider === 'openrouter'
+      ? openRouterModel
+      : apiProvider === 'openai_compatible'
+        ? customModel
+        : selectedModel;
+    const endpointSuffix = apiProvider === 'openai_compatible' && customBaseUrl.trim()
+      ? `_endpoint_${hashString(customBaseUrl.trim().toLowerCase())}`
+      : '';
+    const modelSuffix = `_model_${apiProvider}_${effectiveModel}${endpointSuffix}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+
     let targetAnalyzeUrl = sourceMode === 'gdrive' ? gdriveUrl.trim() : (sourceMode === 'twitch' ? (twitchUrl.trim() || url.trim()) : url.trim());
     let videoId = extractVideoId(targetAnalyzeUrl);
     let currentVideoInfo = uploadedVideoInfo;
@@ -224,7 +260,7 @@ export function useVideoAnalysis({
       setCurrentStep(1);
       setStepProgress({ 1: 20, 2: 0, 3: 0, 4: 0 });
       setOverallProgress(5);
-      setActiveProcessingModel(selectedModel);
+      setActiveProcessingModel(effectiveModel);
 
       if (!currentVideoInfo && uploadedVideoFile) {
         setIsUploadingVideo(true);
@@ -309,7 +345,6 @@ export function useVideoAnalysis({
     // Cache check for YouTube
     if (sourceMode === 'youtube' && videoId) {
       const promptSuffix = customPrompt.trim() ? `_prompt_${customPrompt.trim().replace(/[^a-zA-Z0-9]/g, '_')}` : '';
-      const modelSuffix = `_model_${selectedModel}`;
       const clipsSuffix = clipCountMode === 'auto' ? '_clips_auto' : `_clips_${targetClipCount}`;
       const langSuffix = subtitlesSource === 'youtube' ? `_lang_${transcriptLanguage}` : '';
       const cacheKey = `cheat_clip_cache_${videoId}_${durationPref}${modelSuffix}${clipsSuffix}${promptSuffix}${rangeSuffix}${manualSuffix}${langSuffix}`;
@@ -377,7 +412,6 @@ export function useVideoAnalysis({
     const isGDrive = isGoogleDriveUrl(targetAnalyzeUrl);
     setAiStage(isGDrive ? 'Connecting to Google Drive' : 'Initializing Analysis Pipeline');
     setAiDetail(sourceMode === 'upload' ? 'Inspecting local video container & audio track...' : isGDrive ? 'Connecting to Google Drive and resolving video...' : 'Connecting to YouTube and resolving media stream metadata...');
-    const effectiveModel = apiProvider === 'openrouter' ? openRouterModel : selectedModel;
     setActiveProcessingModel(effectiveModel);
     setLoadingDetails(sourceMode === 'upload' ? 'Inspecting local video file...' : isGDrive ? 'Connecting to Google Drive...' : 'Connecting to YouTube...');
 
@@ -400,6 +434,9 @@ export function useVideoAnalysis({
           api_provider: apiProvider,
           openrouter_key: apiProvider === 'openrouter' ? (openRouterKey.trim() || undefined) : undefined,
           openrouter_model: apiProvider === 'openrouter' ? openRouterModel : undefined,
+          custom_base_url: apiProvider === 'openai_compatible' ? customBaseUrl.trim() : undefined,
+          custom_api_key: apiProvider === 'openai_compatible' ? (customApiKey.trim() || undefined) : undefined,
+          custom_model: apiProvider === 'openai_compatible' ? customModel.trim() : undefined,
           custom_prompt: customPrompt.trim() || undefined,
           range_start: rangeStartSecs,
           range_end: rangeEndSecs,
@@ -506,7 +543,6 @@ export function useVideoAnalysis({
       if (resultData.video_id) {
         try {
           const promptSuffix = customPrompt.trim() ? `_prompt_${customPrompt.trim().replace(/[^a-zA-Z0-9]/g, '_')}` : '';
-          const modelSuffix = `_model_${selectedModel}`;
           const clipsSuffix = clipCountMode === 'auto' ? '_clips_auto' : `_clips_${targetClipCount}`;
           const langSuffix = subtitlesSource === 'youtube' ? `_lang_${transcriptLanguage}` : '';
           const targetCacheKey = `cheat_clip_cache_${resultData.video_id}_${durationPref}${modelSuffix}${clipsSuffix}${promptSuffix}${rangeSuffix}${manualSuffix}${langSuffix}`;
@@ -579,6 +615,9 @@ export function useVideoAnalysis({
     apiKey,
     apiProvider,
     clipCountMode,
+    customBaseUrl,
+    customApiKey,
+    customModel,
     customPrompt,
     customRangeEnd,
     customRangeStart,

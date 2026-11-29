@@ -101,11 +101,23 @@ export default function App() {
     loadingModels,
     openRouterModels,
     loadingOpenRouterModels,
+    customModels,
+    loadingCustomModels,
+    customModelsError,
+    fetchCustomModels,
+    customModelTestStatus,
+    customModelTestMessage,
+    testCustomModel,
+    resetCustomModelTest,
+    resetCustomEndpointScan,
   } = useAiModels({
     apiKey: form.apiKey,
     selectedModel: form.selectedModel,
     setSelectedModel: form.setSelectedModel,
     openRouterKey: form.openRouterKey,
+    customBaseUrl: form.customBaseUrl,
+    customApiKey: form.customApiKey,
+    customModel: form.customModel,
   });
 
   // Video playback controller hook
@@ -182,6 +194,9 @@ export default function App() {
     openRouterKey: form.openRouterKey,
     openRouterModel: form.openRouterModel,
     selectedModel: form.selectedModel,
+    customBaseUrl: form.customBaseUrl,
+    customApiKey: form.customApiKey,
+    customModel: form.customModel,
     durationPref: form.durationPref,
     customPrompt: form.customPrompt,
     targetClipCount: form.targetClipCount,
@@ -458,6 +473,15 @@ export default function App() {
           loadingModels={loadingModels}
           openRouterModels={openRouterModels}
           loadingOpenRouterModels={loadingOpenRouterModels}
+          customModels={customModels}
+          loadingCustomModels={loadingCustomModels}
+          customModelsError={customModelsError}
+          onFetchCustomModels={fetchCustomModels}
+          customModelTestStatus={customModelTestStatus}
+          customModelTestMessage={customModelTestMessage}
+          onTestCustomModel={testCustomModel}
+          onResetCustomModelTest={resetCustomModelTest}
+          onResetCustomEndpointScan={resetCustomEndpointScan}
           loading={analysis.loading}
           setToastMessage={setToastMessage}
           error={analysis.error}

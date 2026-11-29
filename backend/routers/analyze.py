@@ -3,10 +3,12 @@ import json
 import logging
 import os
 import re
+import time
 from typing import List, Optional
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException, Header
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, JSONResponse
 from google import genai
 from google.genai import types
 from pathlib import Path
@@ -22,6 +24,7 @@ from backend.config import (
 from backend.schemas.analyze import (
     AnalyzeRequest,
     AnalyzeResponse,
+    CustomModelTestRequest,
     HeatmapPoint,
     TranscriptLine,
     VideoAnalysis,
@@ -37,6 +40,12 @@ from backend.services.openrouter_service import (
     get_openrouter_fallback_chain,
     analyze_with_openrouter,
 )
+from backend.services.openai_compatible_service import (
+    analyze_with_openai_compatible,
+    fetch_custom_models,
+    test_custom_model,
+)
+from backend.security import mask_sensitive_text
 from backend.services.gdrive_service import (
     download_google_drive_video,
     is_google_drive_url,
@@ -331,6 +340,75 @@ async def list_openrouter_models_endpoint(
     return {"models": models}
 
 
+@router.get("/api/custom-models")
+async def list_custom_models_endpoint(
+    base_url: str = "",
+    api_key: str = "",
+    x_custom_api_key: Optional[str] = Header(None, alias="X-Custom-API-Key"),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+):
+    """Fetches available model IDs from an OpenAI-compatible ``/models`` endpoint.
+    Accepts the optional API key via X-Custom-API-Key or Authorization Bearer header,
+    with query parameter fallback.
+    """
+    token_from_auth = authorization.replace("Bearer ", "").strip() if (authorization and authorization.startswith("Bearer ")) else None
+    effective_key = (x_custom_api_key or token_from_auth or api_key or "").strip()
+
+    try:
+        models = await fetch_custom_models(effective_key, base_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=mask_sensitive_text(str(exc)))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=mask_sensitive_text(str(exc)))
+
+    return {"models": models}
+
+
+@router.post("/api/test-custom-model")
+async def test_custom_model_endpoint(request: CustomModelTestRequest):
+    """Sends a tiny chat completion request to verify a custom model is active.
+
+    Returns HTTP 200 with a ``status`` envelope for upstream failures so the UI
+    always receives the diagnostic detail (and does not trigger bulk retries).
+    """
+    base_url = (request.base_url or "").strip()
+    model_name = (request.model or "").strip()
+
+    if not base_url:
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "message": "Custom Base URL is required."},
+        )
+    if not model_name:
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "message": "Model name is required."},
+        )
+
+    started_at = time.perf_counter()
+    try:
+        await test_custom_model(request.api_key or "", base_url, model_name)
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "message": mask_sensitive_text(str(exc))},
+        )
+    except RuntimeError as exc:
+        detail = mask_sensitive_text(str(exc))
+        logger.warning(f"OpenAI-compatible model test failed: {detail}")
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "error",
+                "message": "Connection failed",
+                "detail": detail,
+            },
+        )
+
+    latency_ms = int((time.perf_counter() - started_at) * 1000)
+    return {"status": "ok", "message": "Model active", "latency_ms": latency_ms}
+
+
 @router.post("/api/analyze")
 async def analyze_video(request: AnalyzeRequest):
     """Stream real-time progress via Server-Sent Events, then deliver the final result."""
@@ -339,11 +417,22 @@ async def analyze_video(request: AnalyzeRequest):
         api_provider = (request.api_provider or "gemini").lower().strip()
         gemini_key = (request.api_key or os.environ.get("GEMINI_API_KEY") or '').strip()
         openrouter_key = (request.openrouter_key or request.api_key or os.environ.get("OPENROUTER_API_KEY") or '').strip()
+        custom_base_url = (request.custom_base_url or os.environ.get("CUSTOM_OPENAI_BASE_URL") or "http://localhost:5000/v1").strip()
+        custom_api_key = (request.custom_api_key or os.environ.get("CUSTOM_OPENAI_API_KEY") or '').strip()
+        custom_model = (request.custom_model or os.environ.get("CUSTOM_OPENAI_MODEL") or "gpt-4o-mini").strip()
         is_mock = (gemini_key.lower() == "mock") if api_provider == "gemini" else False
 
         if api_provider == "openrouter":
             if not openrouter_key:
                 yield _sse({"error": "OpenRouter API Key is required. Please enter it in AI Engine Settings.", "status": 400})
+                return
+        elif api_provider == "openai_compatible":
+            parsed_base = urlparse(custom_base_url)
+            if parsed_base.scheme not in ("http", "https") or not parsed_base.netloc:
+                yield _sse({"error": "Custom Base URL must be a valid http:// or https:// URL (e.g. http://localhost:5000/v1).", "status": 400})
+                return
+            if not custom_model:
+                yield _sse({"error": "Model Name is required for an OpenAI-compatible endpoint.", "status": 400})
                 return
         else:
             if not gemini_key:
@@ -1522,10 +1611,15 @@ async def analyze_video(request: AnalyzeRequest):
             f"Return clips sorted by virality_score desc."
         )
 
-        requested_model = (request.model or 'gemini-2.0-flash').strip()
-        if any(dep in requested_model.lower() for dep in ['gemini-1.0', 'gemini-pro-vision', 'gemini-2.5-flash']):
-            logger.info(f"Requested model '{requested_model}' is outdated or invalid. Upgrading to gemini-2.0-flash.")
-            requested_model = 'gemini-2.0-flash'
+        if api_provider == "openai_compatible":
+            requested_model = custom_model
+        elif api_provider == "openrouter":
+            requested_model = (request.openrouter_model or request.model or 'google/gemini-2.5-flash').strip()
+        else:
+            requested_model = (request.model or 'gemini-2.0-flash').strip()
+            if any(dep in requested_model.lower() for dep in ['gemini-1.0', 'gemini-pro-vision', 'gemini-2.5-flash']):
+                logger.info(f"Requested model '{requested_model}' is outdated or invalid. Upgrading to gemini-2.0-flash.")
+                requested_model = 'gemini-2.0-flash'
 
         yield _sse({
             "step": 4,
@@ -1646,6 +1740,95 @@ async def analyze_video(request: AnalyzeRequest):
                 err_report = str(encountered_quota_error or last_error or "OpenRouter analysis failed.")
                 yield _sse({
                     "error": f"OpenRouter Error: {err_report}",
+                    "status": 500
+                })
+                return
+        elif api_provider == "openai_compatible":
+            MAX_RETRIES = 2
+            MODEL_TIMEOUT_SEC = 120.0
+
+            for attempt in range(MAX_RETRIES):
+                if attempt > 0:
+                    wait = 2
+                    yield _sse({
+                        "step": 4,
+                        "step_progress": 25,
+                        "overall_progress": 75,
+                        "stage": "Transient Retry",
+                        "detail": f"{custom_model} busy or timed out — waiting {wait}s before retry ({attempt + 1}/{MAX_RETRIES})...",
+                        "model": custom_model,
+                        "message": f"{custom_model} is busy or timed out — waiting {wait}s before retry {attempt + 1}/{MAX_RETRIES}..."
+                    })
+                    await asyncio.sleep(wait)
+
+                yield _sse({
+                    "step": 4,
+                    "step_progress": 18,
+                    "overall_progress": 74,
+                    "stage": "Custom Endpoint Dispatch",
+                    "detail": f"Dispatched {len(transcript_dump)} lines to {custom_model} via {custom_base_url}...",
+                    "model": custom_model,
+                    "message": f"Calling OpenAI-compatible model {custom_model}..."
+                })
+
+                task = asyncio.create_task(analyze_with_openai_compatible(
+                    api_key=custom_api_key,
+                    base_url=custom_base_url,
+                    model_name=custom_model,
+                    prompt=prompt,
+                    timeout=MODEL_TIMEOUT_SEC
+                ))
+
+                call_start = asyncio.get_event_loop().time()
+                timed_out = False
+                while not task.done():
+                    done, _ = await asyncio.wait([task], timeout=1.5)
+                    if not done:
+                        elapsed = int(asyncio.get_event_loop().time() - call_start)
+                        if elapsed >= MODEL_TIMEOUT_SEC:
+                            logger.warning(f"Custom endpoint {custom_model} exceeded {MODEL_TIMEOUT_SEC}s timeout.")
+                            task.cancel()
+                            await asyncio.gather(task, return_exceptions=True)
+                            timed_out = True
+                            last_error = TimeoutError(f"{custom_model} inference timed out after {MODEL_TIMEOUT_SEC}s")
+                            break
+
+                        step_prog = min(96, 20 + int(elapsed * 1.5))
+                        overall_prog = 70 + int(step_prog * 0.28)
+                        yield _sse({
+                            "step": 4,
+                            "keepalive": True,
+                            "step_progress": step_prog,
+                            "overall_progress": overall_prog,
+                            "stage": "AI Retention & Virality Synthesis",
+                            "detail": f"Analyzing video transcript moments using {custom_model} at {custom_base_url} ({elapsed}s)...",
+                            "model": custom_model,
+                            "elapsed": elapsed,
+                            "message": f"[{custom_model} | {elapsed}s] Analyzing moments..."
+                        })
+
+                if timed_out:
+                    continue
+
+                try:
+                    validated_res = await task
+                    analysis_data = validated_res.model_dump()
+                    successful_model = custom_model
+                    logger.info(f"OpenAI-compatible analysis succeeded using {successful_model} at {mask_sensitive_text(custom_base_url)} with {len(analysis_data.get('clips', []))} clips.")
+                    break
+                except Exception as e:
+                    last_error = e
+                    logger.warning(f"Error from OpenAI-compatible endpoint {custom_model}: {mask_sensitive_text(str(e))}")
+                    err_str = str(e).lower()
+                    if any(x in err_str for x in ('429', 'quota', 'credit', 'rate limit', 'balance')):
+                        encountered_quota_error = e
+                    if any(x in err_str for x in ('400', '401', '403', '404', 'invalid', 'unsupported', 'not found')):
+                        break
+
+            if analysis_data is None:
+                err_report = str(encountered_quota_error or last_error or "OpenAI-compatible endpoint analysis failed.")
+                yield _sse({
+                    "error": f"OpenAI-Compatible Endpoint Error: {err_report}",
                     "status": 500
                 })
                 return
