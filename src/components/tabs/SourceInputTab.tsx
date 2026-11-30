@@ -1,7 +1,8 @@
 import React from 'react';
-import { AlertTriangle, Upload, ExternalLink, X, RefreshCw, Sparkles } from 'lucide-react';
+import { AlertTriangle, Upload, ExternalLink, X, RefreshCw, Sparkles, Zap } from 'lucide-react';
 import { HackerApiKeyInput } from '../HackerApiKeyInput';
 import { useLanguage } from '../../locales';
+import type { CustomModelTestStatus } from '../../hooks/useAiModels';
 
 export interface SourceInputTabProps {
   isActive: boolean;
@@ -34,8 +35,8 @@ export interface SourceInputTabProps {
   setIsDragOverVideo: (val: boolean) => void;
   videoFileInputRef: React.RefObject<HTMLInputElement | null>;
   // AI Config
-  apiProvider: 'gemini' | 'openrouter';
-  setApiProvider: (provider: 'gemini' | 'openrouter') => void;
+  apiProvider: 'gemini' | 'openrouter' | 'openai_compatible';
+  setApiProvider: (provider: 'gemini' | 'openrouter' | 'openai_compatible') => void;
   apiKey: string;
   setApiKey: (key: string) => void;
   selectedModel: string;
@@ -52,6 +53,21 @@ export interface SourceInputTabProps {
   setCustomOpenRouterModel: (model: string) => void;
   isCustomOpenRouterModel: boolean;
   setIsCustomOpenRouterModel: (val: boolean) => void;
+  customBaseUrl: string;
+  setCustomBaseUrl: (val: string) => void;
+  customApiKey: string;
+  setCustomApiKey: (val: string) => void;
+  customModel: string;
+  setCustomModel: (val: string) => void;
+  customModels: string[];
+  loadingCustomModels: boolean;
+  customModelsError: string | null;
+  onFetchCustomModels: () => void;
+  customModelTestStatus: CustomModelTestStatus;
+  customModelTestMessage: string;
+  onTestCustomModel: () => void;
+  onResetCustomModelTest: () => void;
+  onResetCustomEndpointScan: () => void;
   // Clip Parameters
   durationPref: '15s' | '30s' | '60s' | 'auto';
   setDurationPref: (pref: '15s' | '30s' | '60s' | 'auto') => void;
@@ -123,6 +139,21 @@ export const SourceInputTab: React.FC<SourceInputTabProps> = ({
   setCustomOpenRouterModel,
   isCustomOpenRouterModel,
   setIsCustomOpenRouterModel,
+  customBaseUrl,
+  setCustomBaseUrl,
+  customApiKey,
+  setCustomApiKey,
+  customModel,
+  setCustomModel,
+  customModels,
+  loadingCustomModels,
+  customModelsError,
+  onFetchCustomModels,
+  customModelTestStatus,
+  customModelTestMessage,
+  onTestCustomModel,
+  onResetCustomModelTest,
+  onResetCustomEndpointScan,
   durationPref,
   setDurationPref,
   customPrompt,
@@ -150,6 +181,26 @@ export const SourceInputTab: React.FC<SourceInputTabProps> = ({
   setError,
 }) => {
   const { t } = useLanguage();
+  const [isManualCustomModel, setIsManualCustomModel] = React.useState(false);
+  const [hasScannedCustomModels, setHasScannedCustomModels] = React.useState(false);
+
+  const customActionBtnStyle: React.CSSProperties = {
+    background: 'rgba(255, 255, 255, 0.05)',
+    border: '1px solid rgba(255, 255, 255, 0.18)',
+    color: 'var(--text-primary)',
+    borderRadius: 0,
+    padding: '0.45rem 0.85rem',
+    fontSize: '0.78rem',
+    fontWeight: 600,
+    fontFamily: "'JetBrains Mono', monospace",
+    cursor: 'pointer',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: '0.4rem',
+    whiteSpace: 'nowrap',
+    flexShrink: 0,
+  };
 
   return (
     <>
@@ -887,12 +938,16 @@ export const SourceInputTab: React.FC<SourceInputTabProps> = ({
                     [AI] {t.form.aiSettingsTitle}
                   </h3>
                   <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)', fontFamily: "'JetBrains Mono', monospace" }}>
-                    {apiProvider === 'gemini' ? 'ENGINE: GOOGLE_GEMINI' : 'ENGINE: OPENROUTER_MULTILLM'}
+                    {apiProvider === 'gemini'
+                      ? 'ENGINE: GOOGLE_GEMINI'
+                      : apiProvider === 'openrouter'
+                        ? 'ENGINE: OPENROUTER_MULTILLM'
+                        : 'ENGINE: OPENAI_COMPATIBLE'}
                   </span>
                 </div>
 
                 {/* Provider Selection Tabs */}
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem', background: '#0a0a0f', padding: '3px', border: '1px solid rgba(255, 0, 255, 0.2)' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '0.5rem', background: '#0a0a0f', padding: '3px', border: '1px solid rgba(255, 0, 255, 0.2)' }}>
                   <button
                     type="button"
                     onClick={() => {
@@ -907,9 +962,11 @@ export const SourceInputTab: React.FC<SourceInputTabProps> = ({
                       border: 'none',
                       fontWeight: 700,
                       fontFamily: "'JetBrains Mono', monospace",
-                      fontSize: '0.75rem',
+                      fontSize: '0.72rem',
                       cursor: 'pointer',
-                      letterSpacing: '0.04em',
+                      letterSpacing: '0.02em',
+                      lineHeight: 1.2,
+                      whiteSpace: 'normal',
                       transition: 'all 0.15s ease',
                       boxShadow: apiProvider === 'gemini' ? '0 0 10px rgba(255, 0, 255, 0.4)' : 'none',
                     }}
@@ -930,14 +987,41 @@ export const SourceInputTab: React.FC<SourceInputTabProps> = ({
                       border: 'none',
                       fontWeight: 700,
                       fontFamily: "'JetBrains Mono', monospace",
-                      fontSize: '0.75rem',
+                      fontSize: '0.72rem',
                       cursor: 'pointer',
-                      letterSpacing: '0.04em',
+                      letterSpacing: '0.02em',
+                      lineHeight: 1.2,
+                      whiteSpace: 'normal',
                       transition: 'all 0.15s ease',
                       boxShadow: apiProvider === 'openrouter' ? '0 0 10px rgba(255, 0, 255, 0.4)' : 'none',
                     }}
                   >
                     {t.form.providerOpenRouter}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setApiProvider('openai_compatible');
+                      localStorage.setItem('cheat_clip_api_provider', 'openai_compatible');
+                      setError(null);
+                    }}
+                    style={{
+                      padding: '0.55rem 0.5rem',
+                      background: apiProvider === 'openai_compatible' ? '#ff00ff' : 'transparent',
+                      color: apiProvider === 'openai_compatible' ? '#000000' : 'rgba(255, 255, 255, 0.7)',
+                      border: 'none',
+                      fontWeight: 700,
+                      fontFamily: "'JetBrains Mono', monospace",
+                      fontSize: '0.72rem',
+                      cursor: 'pointer',
+                      letterSpacing: '0.02em',
+                      lineHeight: 1.2,
+                      whiteSpace: 'normal',
+                      transition: 'all 0.15s ease',
+                      boxShadow: apiProvider === 'openai_compatible' ? '0 0 10px rgba(255, 0, 255, 0.4)' : 'none',
+                    }}
+                  >
+                    {t.form.providerOpenAICompatible}
                   </button>
                 </div>
 
@@ -1027,7 +1111,7 @@ export const SourceInputTab: React.FC<SourceInputTabProps> = ({
                       </span>
                     </div>
                   </>
-                ) : (
+                ) : apiProvider === 'openrouter' ? (
                   <>
                     {/* OpenRouter API Key input */}
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
@@ -1151,6 +1235,213 @@ export const SourceInputTab: React.FC<SourceInputTabProps> = ({
                         <span><strong>Same-Family Fallback:</strong> {t.form.openrouterResilienceDesc}</span>
                       </span>
                     </div>
+                  </>
+                ) : (
+                  <>
+                    {/* Custom OpenAI-compatible Base URL */}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                      <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                        <span style={{ display: 'inline-flex', alignItems: 'center' }}>
+                          {t.form.customBaseUrlLabel}
+                          <span style={{ marginLeft: '0.4rem', fontSize: '0.7rem', fontWeight: 800, color: '#ff1e27', background: 'rgba(255, 30, 39, 0.15)', border: '1px solid #ff1e27', borderRadius: 0, padding: '0.1rem 0.45rem', letterSpacing: '0.05em', boxShadow: '0 0 8px rgba(255, 30, 39, 0.3)' }}>{t.form.apiKeyRequired}</span>
+                        </span>
+                      </label>
+                      <input
+                        id="custom-base-url-input"
+                        type="text"
+                        className="form-input"
+                        value={customBaseUrl}
+                        onChange={(e) => {
+                          setCustomBaseUrl(e.target.value);
+                          localStorage.setItem('cheat_clip_custom_base_url', e.target.value);
+                          setHasScannedCustomModels(false);
+                          setIsManualCustomModel(false);
+                          onResetCustomEndpointScan();
+                          if (e.target.value.trim()) setError(null);
+                        }}
+                        disabled={loading}
+                        placeholder={t.form.customBaseUrlPlaceholder}
+                        style={{ height: '42px', fontFamily: "'JetBrains Mono', monospace", fontSize: '0.85rem' }}
+                      />
+                      {!customBaseUrl.trim() && (
+                        <span style={{ fontSize: '0.75rem', color: '#ff1e27', display: 'flex', alignItems: 'center', gap: '0.3rem', fontWeight: 600 }}>
+                          <AlertTriangle size={13} color="#ff1e27" />
+                          {t.form.customBaseUrlErrorHint}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Custom OpenAI-compatible API key (optional) */}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                      <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                        <span>{t.form.customApiKeyLabel}</span>
+                      </label>
+                      <HackerApiKeyInput
+                        id="custom-api-key-input"
+                        value={customApiKey}
+                        onChange={(val) => {
+                          setCustomApiKey(val);
+                          localStorage.setItem('cheat_clip_custom_api_key', val);
+                          onResetCustomModelTest();
+                        }}
+                        disabled={loading}
+                        placeholder={t.form.customApiKeyPlaceholder}
+                        error={false}
+                        revealLabel={t.form.revealKey}
+                        maskLabel={t.form.maskKey}
+                      />
+                    </div>
+
+                    {/* Custom OpenAI-compatible model name */}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                      <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                        <span style={{ display: 'inline-flex', alignItems: 'center' }}>
+                          {t.form.customModelLabel}
+                          <span style={{ marginLeft: '0.4rem', fontSize: '0.7rem', fontWeight: 800, color: '#ff1e27', background: 'rgba(255, 30, 39, 0.15)', border: '1px solid #ff1e27', borderRadius: 0, padding: '0.1rem 0.45rem', letterSpacing: '0.05em', boxShadow: '0 0 8px rgba(255, 30, 39, 0.3)' }}>{t.form.apiKeyRequired}</span>
+                        </span>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+                          {loadingCustomModels && (
+                            <span style={{ fontSize: '0.72rem', color: 'var(--primary)', animation: 'pulse 1.5s infinite ease-in-out' }}>
+                              ⏳ {t.form.customFetchModelsLoading}
+                            </span>
+                          )}
+                          {customModels.length > 0 && (
+                            <span
+                              onClick={() => setIsManualCustomModel((prev) => !prev)}
+                              style={{
+                                cursor: 'pointer',
+                                color: isManualCustomModel ? 'var(--primary)' : 'var(--text-muted)',
+                                fontSize: '0.72rem',
+                                fontFamily: "'JetBrains Mono', monospace",
+                                textDecoration: 'underline'
+                              }}
+                            >
+                              {isManualCustomModel ? t.form.customModelSelectPreset : t.form.customModelManual}
+                            </span>
+                          )}
+                        </span>
+                      </label>
+                      <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'stretch', flexWrap: 'wrap' }}>
+                        {customModels.length > 0 && !isManualCustomModel ? (
+                          <select
+                            id="custom-model-input"
+                            className="form-input"
+                            value={customModel}
+                            onChange={(e) => {
+                              setCustomModel(e.target.value);
+                              localStorage.setItem('cheat_clip_custom_model', e.target.value);
+                              onResetCustomModelTest();
+                              if (e.target.value.trim()) setError(null);
+                            }}
+                            disabled={loading}
+                            style={{ flex: '1 1 220px', minWidth: 0, padding: '0.6rem 1rem', fontSize: '0.85rem', height: '42px', cursor: 'pointer', appearance: 'auto', background: 'rgba(255,255,255,0.03)', border: '1px solid var(--border-color)', borderRadius: 0, fontFamily: "'JetBrains Mono', monospace" }}
+                          >
+                            {!customModel && (
+                              <option value="" style={{ background: '#0a0a0f', color: '#fff' }}>
+                                {t.form.customModelSelectPlaceholder}
+                              </option>
+                            )}
+                            {customModel && !customModels.includes(customModel) && (
+                              <option value={customModel} style={{ background: '#0a0a0f', color: '#fff' }}>
+                                {customModel} {t.form.customModelCurrentSuffix}
+                              </option>
+                            )}
+                            {customModels.map((model) => (
+                              <option key={model} value={model} style={{ background: '#0a0a0f', color: '#fff' }}>
+                                {model}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            id="custom-model-input"
+                            type="text"
+                            className="form-input"
+                            value={customModel}
+                            onChange={(e) => {
+                              setCustomModel(e.target.value);
+                              localStorage.setItem('cheat_clip_custom_model', e.target.value);
+                              onResetCustomModelTest();
+                              if (e.target.value.trim()) setError(null);
+                            }}
+                            disabled={loading}
+                            placeholder={t.form.customModelPlaceholder}
+                            style={{ flex: '1 1 220px', minWidth: 0, height: '42px', fontFamily: "'JetBrains Mono', monospace", fontSize: '0.85rem' }}
+                          />
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setHasScannedCustomModels(true);
+                            setIsManualCustomModel(false);
+                            onFetchCustomModels();
+                          }}
+                          disabled={loading || loadingCustomModels || !customBaseUrl.trim()}
+                          title={t.form.customFetchModelsBtn}
+                          style={{
+                            ...customActionBtnStyle,
+                            opacity: (loading || loadingCustomModels || !customBaseUrl.trim()) ? 0.45 : 1,
+                            cursor: (loading || loadingCustomModels || !customBaseUrl.trim()) ? 'not-allowed' : 'pointer'
+                          }}
+                        >
+                          <RefreshCw size={14} className={loadingCustomModels ? 'spinner-icon' : ''} />
+                          {loadingCustomModels ? t.form.customFetchModelsLoading : t.form.customFetchModelsBtn}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={onTestCustomModel}
+                          disabled={loading || customModelTestStatus === 'testing' || !customBaseUrl.trim() || !customModel.trim()}
+                          title={t.form.customTestConnectionBtn}
+                          style={{
+                            ...customActionBtnStyle,
+                            opacity: (loading || customModelTestStatus === 'testing' || !customBaseUrl.trim() || !customModel.trim()) ? 0.45 : 1,
+                            cursor: (loading || customModelTestStatus === 'testing' || !customBaseUrl.trim() || !customModel.trim()) ? 'not-allowed' : 'pointer'
+                          }}
+                        >
+                          {customModelTestStatus === 'testing' ? <RefreshCw size={14} className="spinner-icon" /> : <Zap size={14} />}
+                          {customModelTestStatus === 'testing' ? t.form.customTestConnectionLoading : t.form.customTestConnectionBtn}
+                        </button>
+                      </div>
+                      {!customModel.trim() && (
+                        <span style={{ fontSize: '0.75rem', color: '#ff1e27', display: 'flex', alignItems: 'center', gap: '0.3rem', fontWeight: 600 }}>
+                          <AlertTriangle size={13} color="#ff1e27" />
+                          {t.form.customModelErrorHint}
+                        </span>
+                      )}
+                      {customModelTestStatus === 'success' && (
+                        <span style={{ fontSize: '0.75rem', color: '#4ade80', display: 'flex', alignItems: 'center', gap: '0.35rem', fontWeight: 700 }}>
+                          ✓ {t.form.customTestSuccess}
+                          {customModelTestMessage && (
+                            <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>— {customModelTestMessage}</span>
+                          )}
+                        </span>
+                      )}
+                      {customModelTestStatus === 'error' && (
+                        <span style={{ fontSize: '0.75rem', color: '#f87171', display: 'flex', alignItems: 'flex-start', gap: '0.35rem', fontWeight: 700, lineHeight: 1.4 }}>
+                          <span>❌ {t.form.customTestFailed}</span>
+                          {customModelTestMessage && (
+                            <span style={{ color: '#fca5a5', fontWeight: 400 }}>— {customModelTestMessage}</span>
+                          )}
+                        </span>
+                      )}
+                      {customModelsError && (
+                        <span style={{ fontSize: '0.75rem', color: '#f87171', display: 'flex', alignItems: 'flex-start', gap: '0.35rem', fontWeight: 600, lineHeight: 1.4 }}>
+                          <AlertTriangle size={13} color="#f87171" style={{ flexShrink: 0, marginTop: '2px' }} />
+                          <span>{customModelsError}</span>
+                        </span>
+                      )}
+                      {hasScannedCustomModels && !loadingCustomModels && customModels.length === 0 && !customModelsError && (
+                        <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                          {t.form.customFetchModelsEmpty}
+                        </span>
+                      )}
+                    </div>
+
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', lineHeight: 1.4, marginTop: '0.2rem' }}>
+                      NOTE: {t.form.customEndpointNote}
+                    </span>
                   </>
                 )}
 

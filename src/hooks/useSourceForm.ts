@@ -27,11 +27,14 @@ export function useSourceForm() {
     return '30s';
   });
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('cheat_clip_gemini_api_key') || '');
-  const [apiProvider, setApiProvider] = useState<'gemini' | 'openrouter'>(() => {
+  const [apiProvider, setApiProvider] = useState<'gemini' | 'openrouter' | 'openai_compatible'>(() => {
     const saved = localStorage.getItem('cheat_clip_api_provider');
-    return (saved === 'openrouter' || saved === 'gemini') ? saved : 'gemini';
+    return (saved === 'openrouter' || saved === 'gemini' || saved === 'openai_compatible') ? saved : 'gemini';
   });
   const [openRouterKey, setOpenRouterKey] = useState<string>(() => localStorage.getItem('cheat_clip_openrouter_key') || '');
+  const [customBaseUrl, setCustomBaseUrl] = useState<string>(() => localStorage.getItem('cheat_clip_custom_base_url') || 'http://localhost:5000/v1');
+  const [customApiKey, setCustomApiKey] = useState<string>(() => localStorage.getItem('cheat_clip_custom_api_key') || '');
+  const [customModel, setCustomModel] = useState<string>(() => localStorage.getItem('cheat_clip_custom_model') || 'gpt-4o-mini');
   const [openRouterModel, setOpenRouterModel] = useState<string>(() => {
     const saved = localStorage.getItem('cheat_clip_openrouter_model');
     return saved || 'google/gemini-2.5-flash';
@@ -101,6 +104,12 @@ export function useSourceForm() {
     setOpenRouterKey,
     openRouterModel,
     setOpenRouterModel,
+    customBaseUrl,
+    setCustomBaseUrl,
+    customApiKey,
+    setCustomApiKey,
+    customModel,
+    setCustomModel,
     customOpenRouterModel,
     setCustomOpenRouterModel,
     isCustomOpenRouterModel,
