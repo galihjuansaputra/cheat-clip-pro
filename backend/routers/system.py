@@ -72,7 +72,13 @@ async def clear_temp_folder(authorized: bool = Depends(verify_admin_access)):
 @router.post("/api/cleanup-expired-temp")
 async def cleanup_expired_temp(max_age_hours: int = 1, authorized: bool = Depends(verify_admin_access)):
     """Deletes temporary frame images and slices older than max_age_hours."""
-    return cleanup_expired_temp_files(max_age_hours=max_age_hours)
+    if not is_update_allowed():
+        raise HTTPException(
+            status_code=403,
+            detail="Manual server-side cleanup is disabled in server mode for safety."
+        )
+    safe_hours = max(1, min(int(max_age_hours), 8760))
+    return cleanup_expired_temp_files(max_age_hours=safe_hours)
 
 
 @router.post("/api/auto-cleanup")
@@ -82,9 +88,16 @@ async def api_trigger_auto_cleanup(
     authorized: bool = Depends(verify_admin_access)
 ):
     """Manually triggers dual-mode auto-cleanup (Option 1: TTL + Option 2: Quota)."""
+    if not is_update_allowed():
+        raise HTTPException(
+            status_code=403,
+            detail="Manual server-side cleanup is disabled in server mode for safety."
+        )
+    safe_age = max(60, min(int(max_age_seconds), 86400 * 30))
+    safe_gb = max(0.5, min(float(max_storage_gb), 500.0))
     return auto_cleanup_expired_files(
-        max_age_seconds=max_age_seconds,
-        max_storage_bytes=int(max_storage_gb * 1024 * 1024 * 1024)
+        max_age_seconds=safe_age,
+        max_storage_bytes=int(safe_gb * 1024 * 1024 * 1024)
     )
 
 

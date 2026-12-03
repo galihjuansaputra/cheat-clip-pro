@@ -269,11 +269,12 @@ async def extract_clip_audio_stream(
             logger.warning(f"Audio extraction ffmpeg error for {file_path.name}: {err}")
             raise HTTPException(status_code=500, detail="Failed to extract audio track")
 
+        safe_stem = re.sub(r'[\r\n"\\]', "", file_path.stem).strip() or "clip"
         return Response(
             content=proc.stdout,
             media_type="audio/wav",
             headers={
-                "Content-Disposition": f'inline; filename="{file_path.stem}_audio.wav"',
+                "Content-Disposition": f'inline; filename="{safe_stem}_audio.wav"',
                 "Content-Type": "audio/wav",
                 "Cache-Control": "public, max-age=3600"
             }
@@ -492,7 +493,11 @@ def get_watermark_file(file_name: str):
         else "image/jpeg" if (clean_name.endswith(".jpg") or clean_name.endswith(".jpeg"))
         else "image/webp"
     )
-    return FileResponse(file_path, media_type=media_type, filename=clean_name)
+    headers = {}
+    if media_type == "image/svg+xml":
+        # Prevent script execution if SVG watermark is opened directly in browser
+        headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+    return FileResponse(file_path, media_type=media_type, filename=clean_name, headers=headers)
 
 
 @router.get("/api/clip-frame")
@@ -507,9 +512,10 @@ async def get_clip_frame(
     Guarantees returning a real video frame, never a promotional thumbnail.
     """
     try:
-        effective_vurl = video_url or canonical_video_url(video_id)
-        frame_path = await asyncio.to_thread(extract_clip_frame, effective_vurl, video_id, timestamp, cookies)
-        if frame_path and os.path.exists(frame_path):
+        safe_id = re.sub(r'[^a-zA-Z0-9_-]', '_', video_id)
+        effective_vurl = video_url or canonical_video_url(safe_id)
+        frame_path = await asyncio.to_thread(extract_clip_frame, effective_vurl, safe_id, timestamp, cookies)
+        if frame_path and os.path.exists(frame_path) and _is_safe_path(Path(frame_path)):
             return FileResponse(frame_path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
     except Exception as e:
         logger.warning(f"Failed to serve extracted frame for {video_id}: {e}")

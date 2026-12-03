@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 import zipfile
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
@@ -216,6 +217,18 @@ async def get_render_progress(batch_id: str):
     )
 
 
+def _is_safe_export_path(target_path: Path, allowed_roots: List[Path]) -> bool:
+    try:
+        resolved = target_path.resolve()
+        return any(resolved == root.resolve() or resolved.is_relative_to(root.resolve()) for root in allowed_roots)
+    except Exception:
+        return False
+
+
+def _sanitize_header_filename(name: str) -> str:
+    return re.sub(r'[\r\n"\\]', "", name).strip() or "download.mp4"
+
+
 @router.get("/api/download-rendered/{file_name}")
 def download_rendered_file(
     file_name: str,
@@ -225,15 +238,16 @@ def download_rendered_file(
 ):
     safe_name = os.path.basename(file_name)
     file_path = EXPORTS_DIR / safe_name
-    if not file_path.exists():
+    if not file_path.exists() or not _is_safe_export_path(file_path, [EXPORTS_DIR]):
         raise HTTPException(status_code=404, detail="Rendered clip not found")
 
     # If title provided, sanitize and use as download filename
     dl_filename = safe_name
     if title and title.strip():
-        clean_title = re.sub(r'[\\/*?:"<>|]', "", title.strip())
+        clean_title = re.sub(r'[\\/*?:"<>|\r\n]', "", title.strip())
         if clean_title:
             dl_filename = f"{clean_title}.mp4" if not clean_title.lower().endswith(".mp4") else clean_title
+    dl_filename = _sanitize_header_filename(dl_filename)
 
     range_header = request.headers.get("range") if request else None
     if inline or range_header:
@@ -248,9 +262,11 @@ def download_rendered_file(
 
 @router.get("/api/download-batch-zip/{batch_id}")
 def download_batch_zip(batch_id: str):
-    clean_id = os.path.basename(batch_id)
+    clean_id = re.sub(r'[^a-zA-Z0-9_-]', '_', os.path.basename(batch_id))
     safe_name = f"cheat_clip_pro_{clean_id}.zip"
     file_path = EXPORTS_DIR / safe_name
+    if not _is_safe_export_path(file_path, [EXPORTS_DIR]):
+        raise HTTPException(status_code=400, detail="Invalid batch id")
     if not file_path.exists():
         # Attempt to package any completed clips for this batch on the fly
         job = RENDER_BATCHES.get(batch_id)
@@ -261,11 +277,11 @@ def download_batch_zip(batch_id: str):
                     for c in job["clips"]:
                         c_out = c.get("output_path")
                         if not c_out and c.get("download_url"):
-                            fname = c["download_url"].split("/")[-1]
+                            fname = os.path.basename(c["download_url"].split("/")[-1])
                             c_out = str(EXPORTS_DIR / fname)
-                        if c_out and os.path.exists(c_out):
+                        if c_out and os.path.exists(c_out) and _is_safe_export_path(Path(c_out), [EXPORTS_DIR]):
                             raw_title = (c.get("title") or "").strip()
-                            clean_title = re.sub(r'[\\/*?:"<>|]', "", raw_title) or os.path.splitext(os.path.basename(c_out))[0]
+                            clean_title = re.sub(r'[\\/*?:"<>|\r\n]', "", raw_title) or os.path.splitext(os.path.basename(c_out))[0]
                             count = title_counts.get(clean_title, 0)
                             title_counts[clean_title] = count + 1
                             arc_name = f"{clean_title}.mp4" if count == 0 else f"{clean_title} ({count}).mp4"
