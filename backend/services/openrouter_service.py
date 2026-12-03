@@ -227,7 +227,8 @@ async def analyze_with_openrouter(
     api_key: str,
     model_name: str,
     prompt: str,
-    timeout: float = 120.0
+    timeout: float = 120.0,
+    max_tokens: int = 16384,
 ) -> VideoAnalysis:
     """
     Executes a structured JSON video analysis request against OpenRouter.
@@ -271,7 +272,8 @@ async def analyze_with_openrouter(
             {"role": "user", "content": prompt}
         ],
         "response_format": {"type": "json_object"},
-        "temperature": 0.2
+        "temperature": 0.2,
+        "max_tokens": max_tokens,
     }
 
     async with httpx.AsyncClient(timeout=timeout) as client:
@@ -295,22 +297,46 @@ async def analyze_with_openrouter(
         if not content:
             raise ValueError("OpenRouter returned empty message content.")
 
-        # Robust JSON extraction
+        # Robust JSON extraction (with trailing-comma & truncated-JSON recovery)
         parsed_dict = None
-        try:
-            parsed_dict = json.loads(content)
-        except Exception:
-            # Check for ```json ... ``` code fence
-            fence_match = re.search(r'```(?:json)?\s*([\s\S]*?)\s*```', content)
-            if fence_match:
-                parsed_dict = json.loads(fence_match.group(1))
-            else:
-                # Find outermost { ... }
-                bracket_match = re.search(r'\{[\s\S]*\}', content)
-                if bracket_match:
-                    parsed_dict = json.loads(bracket_match.group(0))
-                else:
-                    raise ValueError(f"Could not parse valid JSON from OpenRouter output: {content[:200]}...")
+        clean_content = content
+        fence_match = re.search(r'```(?:json)?\s*([\s\S]*?)\s*```', clean_content)
+        if fence_match:
+            clean_content = fence_match.group(1).strip()
+        elif clean_content.startswith("```"):
+            clean_content = re.sub(r'^```[a-zA-Z]*\n?', '', clean_content)
+            clean_content = re.sub(r'\n?```$', '', clean_content).strip()
+
+        for candidate in (clean_content, re.sub(r',\s*([\]}])', r'\1', clean_content)):
+            try:
+                parsed_dict = json.loads(candidate)
+                break
+            except Exception:
+                pass
+
+        if parsed_dict is None:
+            bracket_match = re.search(r'\{[\s\S]*\}', clean_content)
+            if bracket_match:
+                try:
+                    parsed_dict = json.loads(re.sub(r',\s*([\]}])', r'\1', bracket_match.group(0)))
+                except Exception:
+                    pass
+
+        if parsed_dict is None:
+            # Recover complete clip objects from truncated JSON output
+            last_brace = clean_content.rfind("}")
+            if last_brace != -1 and '"clips"' in clean_content[:last_brace + 1]:
+                repaired = clean_content[:last_brace + 1]
+                if not repaired.endswith("]}"):
+                    repaired += "}" if repaired.endswith("]") else "\n]}"
+                repaired = re.sub(r',\s*([\]}])', r'\1', repaired)
+                try:
+                    parsed_dict = json.loads(repaired)
+                except Exception:
+                    parsed_dict = None
+
+        if parsed_dict is None:
+            raise ValueError(f"Could not parse valid JSON from OpenRouter output: {content[:200]}...")
 
         # Coerce and validate through VideoAnalysis model
         return VideoAnalysis.model_validate(parsed_dict)
