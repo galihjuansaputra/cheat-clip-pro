@@ -2088,14 +2088,15 @@ async def analyze_video(request: AnalyzeRequest):
             err_str = str(err_to_check).lower() if err_to_check else ""
             is_invalid_key = any(x in err_str for x in ('401', '403', 'api_key', 'invalid key', 'permission'))
             if is_invalid_key or not enriched_transcript:
+                safe_err = mask_sensitive_text(str(err_to_check or "No transcript available."))
                 if is_invalid_key:
                     yield _sse({
-                        "error": f"Invalid or restricted API key ({err_to_check}). Please verify your API key.",
+                        "error": f"Invalid or restricted API key ({safe_err}). Please verify your API key.",
                         "status": 401
                     })
                 else:
                     yield _sse({
-                        "error": f"AI analysis failed: {err_to_check or 'No transcript available.'}",
+                        "error": f"AI analysis failed: {safe_err}",
                         "status": 500
                     })
                 return

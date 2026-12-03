@@ -1,5 +1,7 @@
+import ipaddress
 import json
 import logging
+import os
 import re
 from typing import Any, Dict, List
 from urllib.parse import urlparse
@@ -8,6 +10,7 @@ import httpx
 
 from backend.schemas.analyze import VideoAnalysis
 from backend.security import mask_sensitive_text
+from backend.services.system_service import is_server_environment
 
 logger = logging.getLogger("cheatclip.openai_compatible")
 
@@ -41,6 +44,28 @@ SYSTEM_INSTRUCTION = (
 )
 
 
+def _validate_endpoint_host(parsed_url) -> None:
+    """Blocks SSRF targets (cloud metadata & loopback/link-local) in server/Docker mode."""
+    if not is_server_environment():
+        return
+    if os.environ.get("ALLOW_PRIVATE_AI_ENDPOINTS", "").strip().lower() == "true":
+        return
+    host = (parsed_url.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("Invalid custom Base URL: missing hostname.")
+    if host in ("localhost", "metadata.google.internal", "metadata"):
+        raise ValueError("Private/metadata endpoints are blocked in server mode.")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_loopback or ip.is_link_local or ip.is_private or ip.is_reserved or ip.is_unspecified:
+            raise ValueError("Private/internal IP endpoints are blocked in server mode.")
+    except ValueError as exc:
+        if "blocked in server mode" in str(exc):
+            raise
+        # Hostname (not a raw IP literal) — allowed
+        return
+
+
 def normalize_models_url(base_url: str) -> str:
     """Builds a full /models URL from a user-supplied Base URL.
 
@@ -59,6 +84,7 @@ def normalize_models_url(base_url: str) -> str:
             "Invalid custom Base URL. It must start with http:// or https:// "
             f"(got: {base[:120]})."
         )
+    _validate_endpoint_host(parsed)
 
     trimmed = base.rstrip("/")
     if trimmed.endswith("/chat/completions"):
@@ -118,6 +144,7 @@ def normalize_chat_completions_url(base_url: str) -> str:
             "Invalid custom Base URL. It must start with http:// or https:// "
             f"(got: {base[:120]})."
         )
+    _validate_endpoint_host(parsed)
 
     trimmed = base.rstrip("/")
     if trimmed.endswith("/chat/completions"):
@@ -194,28 +221,51 @@ def _extract_json_object(content: str) -> Dict[str, Any]:
     if not text:
         raise ValueError("OpenAI-compatible endpoint returned empty message content.")
 
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except Exception:
-        pass
+    for candidate in (text, re.sub(r",\s*([\]}])", r"\1", text)):
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
 
     fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text)
     if fence_match:
-        parsed = json.loads(fence_match.group(1))
-        if isinstance(parsed, dict):
-            return parsed
+        fenced = fence_match.group(1).strip()
+        try:
+            parsed = json.loads(re.sub(r",\s*([\]}])", r"\1", fenced))
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            text = fenced
 
     start = text.find("{")
     end = text.rfind("}")
     if start != -1 and end > start:
-        parsed = json.loads(text[start:end + 1])
-        if isinstance(parsed, dict):
-            return parsed
+        snippet = re.sub(r",\s*([\]}])", r"\1", text[start:end + 1])
+        try:
+            parsed = json.loads(snippet)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+
+    # Recover complete clip objects from truncated JSON output
+    last_brace = text.rfind("}")
+    if last_brace != -1 and '"clips"' in text[:last_brace + 1]:
+        repaired = text[:last_brace + 1]
+        if not repaired.endswith("]}"):
+            repaired += "}" if repaired.endswith("]") else "\n]}"
+        repaired = re.sub(r",\s*([\]}])", r"\1", repaired)
+        try:
+            parsed = json.loads(repaired)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
 
     raise ValueError(
-        f"Could not parse valid JSON from OpenAI-compatible output: {text[:200]}..."
+        f"Could not parse valid JSON from OpenAI-compatible output: {mask_sensitive_text(text)[:200]}..."
     )
 
 
@@ -252,6 +302,7 @@ async def analyze_with_openai_compatible(
             {"role": "user", "content": prompt},
         ],
         "temperature": 0.2,
+        "max_tokens": 16384,
         "stream": True,
     }
 
@@ -308,7 +359,7 @@ async def analyze_with_openai_compatible(
                             except json.JSONDecodeError:
                                 pass
     except (httpx.TimeoutException, httpx.TransportError) as exc:
-        raise RuntimeError(f"OpenAI-compatible endpoint connection error: {exc}") from exc
+        raise RuntimeError(f"OpenAI-compatible endpoint connection error: {mask_sensitive_text(str(exc))}") from exc
 
     content = "".join(part for part in content_parts if part).strip()
     if not content:
