@@ -97,12 +97,17 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# CORS configuration supporting configurable ALLOWED_ORIGINS and local development
+# CORS configuration supporting configurable ALLOWED_ORIGINS and local/LAN development
 allowed_origins_env = os.environ.get("ALLOWED_ORIGINS", "").strip()
+cors_kwargs: dict = {
+    "allow_credentials": True,
+    "allow_methods": ["*"],
+    "allow_headers": ["*"],
+}
 if allowed_origins_env:
-    allow_origins = [orig.strip() for orig in allowed_origins_env.split(",") if orig.strip()]
+    cors_kwargs["allow_origins"] = [orig.strip() for orig in allowed_origins_env.split(",") if orig.strip()]
 else:
-    allow_origins = [
+    cors_kwargs["allow_origins"] = [
         "http://localhost:27888",
         "http://127.0.0.1:27888",
         "http://localhost:27889",
@@ -114,15 +119,12 @@ else:
         "http://localhost:3000",
         "http://127.0.0.1:3000",
     ]
+    cors_kwargs["allow_origin_regex"] = (
+        r"^https?://(localhost|127\.0\.0\.1|192\.168\.\d{1,3}\.\d{1,3}|"
+        r"10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(:\d+)?$"
+    )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=allow_origins,
-    allow_origin_regex=r"^https?:\/\/.*$",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(CORSMiddleware, **cors_kwargs)
 
 
 @app.middleware("http")
@@ -167,10 +169,22 @@ if dist_dir.exists() and (dist_dir / "index.html").exists():
 
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
-        file_candidate = dist_dir / full_path
-        if full_path and file_candidate.exists() and file_candidate.is_file():
+        if full_path == "api" or full_path.startswith("api/"):
+            return JSONResponse(status_code=404, content={"detail": "Not found"})
+        dist_root = dist_dir.resolve()
+        try:
+            file_candidate = (dist_root / full_path).resolve()
+        except Exception:
+            return FileResponse(dist_root / "index.html")
+        if (
+            full_path
+            and file_candidate != dist_root
+            and file_candidate.is_relative_to(dist_root)
+            and file_candidate.exists()
+            and file_candidate.is_file()
+        ):
             return FileResponse(file_candidate)
-        return FileResponse(dist_dir / "index.html")
+        return FileResponse(dist_root / "index.html")
     
     logger.info("Cheat Clip PRO production frontend mounted from dist/.")
 else:
