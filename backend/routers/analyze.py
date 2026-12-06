@@ -51,6 +51,11 @@ from backend.services.openai_compatible_service import (
     test_custom_model,
 )
 from backend.security import mask_sensitive_text
+from backend.services.clip_boundaries import (
+    apply_boundary_guards,
+    order_by_quality,
+    parse_compacted_lines,
+)
 from backend.services.gdrive_service import (
     download_google_drive_video,
     is_google_drive_url,
@@ -83,6 +88,37 @@ from backend.utils.text import (
 )
 
 
+def _as_bool(value, default: bool = True) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("false", "no", "0"):
+            return False
+        if low in ("true", "yes", "1"):
+            return True
+    return default
+
+
+def _as_line_number(value) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return -1
+
+
+def _clip_quality_fields(get) -> dict:
+    """Line numbers and quality judgements the AI returns with each clip."""
+    return {
+        "start_line": _as_line_number(get("start_line", -1)),
+        "end_line": _as_line_number(get("end_line", -1)),
+        "standalone": _as_bool(get("standalone", True)),
+        "story_complete": _as_bool(get("story_complete", True)),
+        "hook_opening": str(get("hook_opening", "") or ""),
+        "payoff_closing": str(get("payoff_closing", "") or ""),
+    }
+
+
 def _format_parsed_dict(data: dict, channel: str, lang_code: str) -> dict:
     raw_clips = data.get("clips") or []
     formatted_clips = []
@@ -92,6 +128,7 @@ def _format_parsed_dict(data: dict, channel: str, lang_code: str) -> dict:
         title = sanitize_first_person_title(str(c.get('title', '')), channel, lang=lang_code)
         title_sug = sanitize_first_person_title(str(c.get('title_suggestion', '')), channel, lang=lang_code)
         formatted_clips.append({
+            **_clip_quality_fields(c.get),
             "title": title,
             "start_time": float(c.get('start_time', 0.0) or 0.0),
             "end_time": float(c.get('end_time', 0.0) or 0.0),
@@ -160,7 +197,7 @@ def parse_lenient_json_analysis(raw_text: str, channel: str = "", lang_code: str
         summary_match = re.search(r'"summary"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"', clean_text)
         summary = summary_match.group(1).encode().decode('unicode_escape') if summary_match else ""
 
-        raw_clip_blocks = re.findall(r'\{[^{}]*?"(?:title|start_time)"[^{}]*?\}', clean_text, re.DOTALL)
+        raw_clip_blocks = re.findall(r'\{[^{}]*?"(?:title|start_time|start_line)"[^{}]*?\}', clean_text, re.DOTALL)
         for block in raw_clip_blocks:
             try:
                 clip_obj = json.loads(block)
@@ -174,8 +211,16 @@ def parse_lenient_json_analysis(raw_text: str, channel: str = "", lang_code: str
                 cap_m = re.search(r'"caption_suggestion"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"', block)
                 tag_m = re.search(r'"hashtag_suggestion"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"', block)
                 quotes_m = re.findall(r'"([^"\\]*(?:\\.[^"\\]*)*)"', block)
+                sline_m = re.search(r'"start_line"\s*:\s*(\d+)', block)
+                eline_m = re.search(r'"end_line"\s*:\s*(\d+)', block)
+                standalone_m = re.search(r'"standalone"\s*:\s*(true|false)', block)
+                complete_m = re.search(r'"story_complete"\s*:\s*(true|false)', block)
 
                 clip_obj = {
+                    "start_line": int(sline_m.group(1)) if sline_m else -1,
+                    "end_line": int(eline_m.group(1)) if eline_m else -1,
+                    "standalone": standalone_m.group(1) != "false" if standalone_m else True,
+                    "story_complete": complete_m.group(1) != "false" if complete_m else True,
                     "title": title_m.group(1) if title_m else "",
                     "start_time": float(start_m.group(1)) if start_m else 0.0,
                     "end_time": float(end_m.group(1)) if end_m else 0.0,
@@ -187,7 +232,12 @@ def parse_lenient_json_analysis(raw_text: str, channel: str = "", lang_code: str
                     "hashtag_suggestion": tag_m.group(1) if tag_m else "",
                 }
 
-            if clip_obj.get("start_time", 0.0) or clip_obj.get("end_time", 0.0) or clip_obj.get("title"):
+            if (
+                clip_obj.get("start_time", 0.0)
+                or clip_obj.get("end_time", 0.0)
+                or clip_obj.get("title")
+                or _as_line_number(clip_obj.get("end_line", -1)) >= 0
+            ):
                 clips_list.append(clip_obj)
 
         if clips_list:
@@ -1531,6 +1581,24 @@ async def analyze_video(request: AnalyzeRequest):
 
         channel_context = f"- Channel / Host / Creator: {channel}\n" if channel else ""
 
+        # Every prompt shows transcript lines with a global number (#N) so the AI can
+        # answer with line numbers instead of inventing timestamps.
+        prompt_lines = parse_compacted_lines(transcript_dump)
+        line_number_of: dict = {}
+        for line_no, line_str in enumerate(transcript_dump):
+            line_number_of.setdefault(line_str, line_no)
+        boundary_grace = min(8.0, max_target_duration * 0.15)
+
+        def _guard_clips(clips: list) -> list:
+            return apply_boundary_guards(
+                clips or [],
+                prompt_lines,
+                min_duration=min_target_duration,
+                max_duration=max_target_duration + boundary_grace,
+                start_bound=start_bound,
+                end_bound=end_bound,
+            )
+
         def _build_analysis_prompt(
             segment_lines: List[str],
             seg_start: float,
@@ -1541,7 +1609,9 @@ async def analyze_video(request: AnalyzeRequest):
             is_continuation: bool = False,
             excluded_ranges: Optional[List[str]] = None,
         ) -> str:
-            seg_text = "\n".join(segment_lines)
+            seg_text = "\n".join(
+                f"#{line_number_of.get(line_str, -1)} {line_str}" for line_str in segment_lines
+            )
             if is_auto_clip_count and not is_continuation:
                 count_block = (
                     f"DYNAMIC AUTO CLIP COUNT & TOPIC CURATION RULES:\n"
@@ -1605,8 +1675,14 @@ async def analyze_video(request: AnalyzeRequest):
                 f"   - If the speaker's name is not explicitly stated, use their role or descriptive title (e.g. 'Host Reacts...', 'CEO Reveals...', 'Expert Explains...', 'Guest Breaks Down...' / in Indonesian: 'Host Menjelaskan...', 'Pakar Membongkar...').\n"
                 f"   - Or use objective, curiosity-driven framing (e.g. 'The Real Truth About...', 'How To Master...', 'Why Most People Fail At...', 'The Harsh Reality of...' / in Indonesian: 'Fakta Sebenarnya Tentang...', 'Cara Menguasai...').\n"
                 f"4. Keep titles snappy, viral, engaging, and under 8 words.\n\n"
-                f"Transcript (start|end[|interest] text):\n---\n{seg_text}\n---\n\n"
-                f"Rules: use exact seconds from transcript; clips must start/end at sentence boundaries; do not overlap. "
+                f"CLIP BOUNDARY & QUALITY RULES:\n"
+                f"1. Every transcript line starts with its line number (#N). Choose each clip by line numbers: `start_line` is the line where the hook opens, `end_line` is the line where the payoff finishes. Then copy `start_time` from the start of line `start_line` and `end_time` from the end of line `end_line`. Never invent a time that is not in the transcript.\n"
+                f"2. OPENING: start on a strong hook, a provocative question, a tension beat, or a clear story setup. Never start mid-thought, on a connector ('tapi', 'karena', 'jadi', 'terus', 'but', 'because', 'so'), or with a reference that needs earlier context ('seperti tadi', 'as I said').\n"
+                f"3. ENDING: end only after the final explanation, answer, reaction, or punchline has finished. Never end on a question that is answered in the next lines, on a short filler line ('Oke.', 'Jadi gini.', 'So.'), or right before a 'tapi/karena/makanya/but/because' continuation.\n"
+                f"4. NO BORING INTROS: never pick channel greetings or intros in the first 0:45 ('welcome back', 'halo semuanya', 'hari ini kita bahas', subscribe reminders) unless an explosive hook happens right there.\n"
+                f"5. Judge each clip honestly: set `standalone` to false if a stranger needs earlier parts of the video to follow it, and `story_complete` to false if it stops before the payoff. Fill `hook_opening` (why the first 3 seconds hook) and `payoff_closing` (how it lands).\n\n"
+                f"Transcript (#line start|end[|interest] text):\n---\n{seg_text}\n---\n\n"
+                f"Rules: pick clips by line number (#N) and copy their exact seconds; clips must start/end at sentence boundaries; do not overlap. "
                 f"{bottom_count_rule} "
                 f"Return clips sorted by virality_score desc."
             )
@@ -1938,6 +2014,7 @@ async def analyze_video(request: AnalyzeRequest):
                                     "summary": getattr(parsed, 'summary', ''),
                                     "clips": [
                                         {
+                                            **_clip_quality_fields(lambda k, d=None, _c=c: getattr(_c, k, d)),
                                             "title": sanitize_first_person_title(getattr(c, 'title', ''), channel, lang=lang_code),
                                             "start_time": getattr(c, 'start_time', 0.0),
                                             "end_time": getattr(c, 'end_time', 0.0),
@@ -2075,7 +2152,7 @@ async def analyze_video(request: AnalyzeRequest):
                     collected_summary = win_data["summary"]
                 if call_state.get("model"):
                     successful_model = call_state["model"]
-                all_ai_clips.extend(win_data.get("clips") or [])
+                all_ai_clips.extend(_guard_clips(win_data.get("clips")))
 
             if w_total > 1 and w_idx < w_total - 1:
                 await asyncio.sleep(0.35)
@@ -2154,7 +2231,9 @@ async def analyze_video(request: AnalyzeRequest):
                             collected_summary = cont_data["summary"]
                         if cont_state.get("model"):
                             successful_model = cont_state["model"]
-                        collected_clips = merge_and_deduplicate_clips(collected_clips + cont_data["clips"])
+                        collected_clips = merge_and_deduplicate_clips(
+                            collected_clips + _guard_clips(cont_data["clips"])
+                        )
 
         # ── Heatmap & Dialogue Gap-Fill Fallback (if AI failed or still below target) ──
         ai_clip_count = len(collected_clips)
@@ -2190,7 +2269,11 @@ async def analyze_video(request: AnalyzeRequest):
                 )
                 if fallback_clips:
                     used_fallback_fill = True
-                    collected_clips = merge_and_deduplicate_clips(collected_clips + fallback_clips)
+                    collected_clips = merge_and_deduplicate_clips(collected_clips + _guard_clips(fallback_clips))
+
+        # Clips the AI judged incomplete, or that open on a channel intro, go last so
+        # they are the first to be dropped when trimming to the requested count.
+        collected_clips = order_by_quality(collected_clips)
 
         # Enforce target upper bound for custom counts
         if not is_auto_clip_count and len(collected_clips) > max_clips:
@@ -2240,8 +2323,9 @@ async def analyze_video(request: AnalyzeRequest):
             if hook is None or not (start <= hook <= end):
                 hook = start
             
-            # Enforce max duration constraint (e.g. 90s max for auto)
-            if (end - start) > max_target_duration:
+            # Enforce max duration constraint (e.g. 90s max for auto). The boundary
+            # guards may run a few seconds over so the last sentence can finish.
+            if (end - start) > max_target_duration + boundary_grace:
                 max_end = start + max_target_duration
                 best_end = max_end
                 for l in enriched_transcript:
@@ -2305,7 +2389,8 @@ async def analyze_video(request: AnalyzeRequest):
                 transcript=" ".join(clip_lines),
                 title_suggestion=sanitize_first_person_title(raw_clip.get('title_suggestion', ''), channel, lang=lang_code),
                 caption_suggestion=caption_sug,
-                hashtag_suggestion=hashtag_sug
+                hashtag_suggestion=hashtag_sug,
+                quality_flags=list(raw_clip.get('quality_flags') or []),
             ))
 
         # Enforce max constraint of ~200 clips for auto clip count

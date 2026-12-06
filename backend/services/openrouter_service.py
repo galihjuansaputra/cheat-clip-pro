@@ -252,6 +252,8 @@ async def analyze_with_openrouter(
         '  "clips": [\n'
         "    {\n"
         '      "title": "Snappy title under 8 words attributing speaker",\n'
+        '      "start_line": 12,\n'
+        '      "end_line": 19,\n'
         '      "start_time": 10.0,\n'
         '      "end_time": 45.0,\n'
         '      "hook_time": 12.0,\n'
@@ -259,7 +261,11 @@ async def analyze_with_openrouter(
         '      "key_quotes": ["quote 1", "quote 2"],\n'
         '      "title_suggestion": "Alternative viral hook title",\n'
         '      "caption_suggestion": "Social media post caption",\n'
-        '      "hashtag_suggestion": "#hashtag1 #hashtag2"\n'
+        '      "hashtag_suggestion": "#hashtag1 #hashtag2",\n'
+        '      "standalone": true,\n'
+        '      "story_complete": true,\n'
+        '      "hook_opening": "Why the first 3 seconds hook viewers",\n'
+        '      "payoff_closing": "How the clip lands"\n'
         "    }\n"
         "  ]\n"
         "}"
