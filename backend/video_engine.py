@@ -3520,7 +3520,8 @@ def build_ffmpeg_filtergraph(
     ass_subtitles_path: Optional[str] = None,
     face_box: Optional[Dict[str, Any]] = None,
     title_y_percent: Optional[float] = None,
-    crop_x_percent: Optional[float] = None
+    crop_x_percent: Optional[float] = None,
+    face_track: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str]:
     """
     Constructs the FFmpeg -filter_complex chain with proper aspect ratio center-cropping.
@@ -3537,7 +3538,8 @@ def build_ffmpeg_filtergraph(
         ass_subtitles_path=ass_subtitles_path,
         face_box=face_box,
         title_y_percent=title_y_percent,
-        crop_x_percent=crop_x_percent
+        crop_x_percent=crop_x_percent,
+        face_track=face_track,
     )
 
 
@@ -3719,6 +3721,22 @@ def render_clip_to_mp4(
             streamer_preset=streamer_preset
         )
 
+    # Dense per-shot tracking: crop keyframes that follow the speaker, dual-speaker
+    # detection, and the position/size of a stationary webcam.
+    face_track = None
+    wants_track = enable_face_tracking or is_streamer or streamer_preset == "dual_face"
+    if crop_x_percent is None and wants_track:
+        from backend.video.face_track import analyze_clip
+        face_track = analyze_clip(video_path)
+        if face_track:
+            if face_track.get("face_coverage", 0.0) < 0.2 or not enable_face_tracking or is_streamer:
+                # Too few faces to steer the crop (keep the saliency fallback), or a
+                # layout where the main crop stays put.
+                face_track["keyframes"] = []
+            facecam = face_track.get("facecam")
+            if is_streamer and facecam and (facecam_position or "auto").lower() == "auto":
+                face_box = {"found": True, "facecam": True, **facecam}
+
     filter_complex, out_video_map = build_ffmpeg_filtergraph(
         aspect_ratio=aspect_ratio,
         background_style=background_style,
@@ -3729,7 +3747,8 @@ def render_clip_to_mp4(
         ass_subtitles_path=ass_subtitles_path,
         face_box=face_box,
         title_y_percent=title_y_percent,
-        crop_x_percent=crop_x_percent
+        crop_x_percent=crop_x_percent,
+        face_track=face_track,
     )
 
     filter_chains = [filter_complex]

@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from backend.video_engine import FONTS_DIR, get_ffmpeg_safe_font_path
+from backend.video.face_track import cx_expression
 
 
 def build_ffmpeg_filtergraph(
@@ -15,7 +16,8 @@ def build_ffmpeg_filtergraph(
     ass_subtitles_path: Optional[str] = None,
     face_box: Optional[Dict[str, Any]] = None,
     title_y_percent: Optional[float] = None,
-    crop_x_percent: Optional[float] = None
+    crop_x_percent: Optional[float] = None,
+    face_track: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str]:
     """
     Constructs the FFmpeg -filter_complex chain with proper aspect ratio center-cropping.
@@ -29,11 +31,33 @@ def build_ffmpeg_filtergraph(
     face_cx = float(face_box.get("cx", face_center_ratio)) if face_box else face_center_ratio
     face_cy = float(face_box.get("cy", 0.78 if streamer_preset in ["split_top_cam", "pip_corner"] else 0.35)) if face_box else 0.35
 
+    # Dynamic tracking: the crop center follows the speaker over time (t) instead of
+    # staying at one averaged position. Manual crop offsets always win.
+    track_keys = (face_track or {}).get("keyframes") or []
+    dynamic_cx: Optional[str] = None
+    if crop_x_percent is None and len(track_keys) >= 2 and len({k[1] for k in track_keys}) > 1:
+        dynamic_cx = cx_expression(track_keys)
+
+    def _x_center(crop_w: str, static_cx: float) -> str:
+        """Crop x so the crop is centered on the (dynamic or static) speaker position."""
+        cx_term = dynamic_cx if dynamic_cx is not None else f"{static_cx:.3f}"
+        return f"max(0,min(iw-{crop_w},iw*{cx_term}-{crop_w}/2))"
+
+    # Webcam size for streamer layouts: a detected stationary facecam sets the crop size.
+    cam_frac_split, cam_frac_pip, cam_min_px = 0.38, 0.35, 280
+    if face_box and face_box.get("facecam") and float(face_box.get("h", 0) or 0) > 0:
+        frac = max(0.18, min(0.6, float(face_box["h"]) * 2.8))
+        cam_frac_split = cam_frac_pip = frac
+        cam_min_px = 120
+
+    dual = (face_track or {}).get("dual")
+    use_dual = streamer_preset == "dual_face" and bool(dual) and (aspect_ratio or "9:16").strip().lower() == "9:16"
+
     # 1. Base Layout & Scaling
     if streamer_preset == "split_top_cam":
         if aspect_ratio == "16:9":
             # 16:9 split: top cam 1080x608 (16:9) tightly cropped around face, bottom feed 1080x608 (16:9)
-            cam_h = "min(ih, max(240, ih*0.38))"
+            cam_h = f"min(ih, max({min(cam_min_px, 240)}, ih*{cam_frac_split:.3f}))"
             cam_w = f"min(iw, ({cam_h})*16/9)"
             cam_x = f"max(0, min(iw-ow, iw*{face_cx:.3f}-ow/2))"
             cam_y = f"max(0, min(ih-oh, ih*{face_cy:.3f}-oh/2))"
@@ -53,7 +77,7 @@ def build_ffmpeg_filtergraph(
 
         elif aspect_ratio == "1:1":
             # 1:1 split: top cam 960x960 (1:1) tightly cropped around face, bottom feed 960x960 (1:1)
-            cam_h = "min(ih, max(280, ih*0.38))"
+            cam_h = f"min(ih, max({cam_min_px}, ih*{cam_frac_split:.3f}))"
             cam_w = f"min(iw, {cam_h})"
             cam_x = f"max(0, min(iw-ow, iw*{face_cx:.3f}-ow/2))"
             cam_y = f"max(0, min(ih-oh, ih*{face_cy:.3f}-oh/2))"
@@ -73,7 +97,7 @@ def build_ffmpeg_filtergraph(
 
         elif aspect_ratio == "4:3":
             # 4:3 split: top cam 1080x810 (4:3) tightly cropped around face, bottom feed 1080x810 (4:3)
-            cam_h = "min(ih, max(280, ih*0.38))"
+            cam_h = f"min(ih, max({cam_min_px}, ih*{cam_frac_split:.3f}))"
             cam_w = f"min(iw, ({cam_h})*4/3)"
             cam_x = f"max(0, min(iw-ow, iw*{face_cx:.3f}-ow/2))"
             cam_y = f"max(0, min(ih-oh, ih*{face_cy:.3f}-oh/2))"
@@ -93,7 +117,7 @@ def build_ffmpeg_filtergraph(
 
         else:  # 9:16
             # 9:16 Split: full bleed 1080x1920 with crisp facecam on top and centered gameplay on bottom
-            cam_h = "min(ih, max(280, ih*0.38))"
+            cam_h = f"min(ih, max({cam_min_px}, ih*{cam_frac_split:.3f}))"
             cam_w = f"min(iw, ({cam_h})*4/3)"
             cam_x = f"max(0, min(iw-ow, iw*{face_cx:.3f}-ow/2))"
             cam_y = f"max(0, min(ih-oh, ih*{face_cy:.3f}-oh/2))"
@@ -114,7 +138,7 @@ def build_ffmpeg_filtergraph(
 
     elif streamer_preset == "pip_corner":
         # PIP Box tightly cropped on face (320x240)
-        pip_cam_h = "min(ih, max(220, ih*0.35))"
+        pip_cam_h = f"min(ih, max({min(cam_min_px, 220)}, ih*{cam_frac_pip:.3f}))"
         pip_cam_w = f"min(iw, ({pip_cam_h})*4/3)"
         pip_cam_x = f"max(0, min(iw-ow, iw*{face_cx:.3f}-ow/2))"
         pip_cam_y = f"max(0, min(ih-oh, ih*{face_cy:.3f}-oh/2))"
@@ -200,27 +224,46 @@ def build_ffmpeg_filtergraph(
                 safe_cx = max(0.22, min(0.78, safe_cx))
                 crop_ratio_safe = max(0.0, min(1.0, (safe_cx - 0.158) / 0.684))
             pip_x, pip_y = 736, 120
+            main_x = f"(iw-ih*9/16)*{crop_ratio_safe:.3f}"
             filters.append(
                 f"[v_pts]split=2[main_raw][pip_raw];"
-                f"[main_raw]crop=ih*9/16:ih:(iw-ih*9/16)*{crop_ratio_safe:.3f}:0,scale=1080:1920:flags=lanczos[main_base];"
+                f"[main_raw]crop=ih*9/16:ih:'{main_x}':0,scale=1080:1920:flags=lanczos[main_base];"
                 f"{pip_crop}"
                 f"[main_base][pip_box]overlay=x={pip_x}:y={pip_y}[layout_base]"
             )
 
         current_v = "[layout_base]"
 
+    elif use_dual:
+        # Two speakers far apart: stack each one in a 1080x960 half (left speaker on top).
+        parts = [f"[v_pts]split=2[dual_a][dual_b]"]
+        for tag, person in (("a", dual["left"]), ("b", dual["right"])):
+            height_frac = max(0.45, min(1.0, float(person.get("h", 0.2)) * 3.5))
+            cw = f"min(iw,ih*{height_frac:.3f}*9/8)"
+            ch = f"min(ih*{height_frac:.3f},iw*8/9)"
+            cx = f"max(0,min(iw-ow,iw*{float(person['cx']):.4f}-ow/2))"
+            cy = f"max(0,min(ih-oh,ih*{float(person['cy']):.4f}-oh*0.4))"
+            parts.append(f"[dual_{tag}]crop='{cw}':'{ch}':'{cx}':'{cy}',scale=1080:960:flags=lanczos,setsar=1[dual_{tag}_box]")
+        parts.append("[dual_a_box][dual_b_box]vstack=inputs=2[layout_base]")
+        filters.append(";".join(parts))
+        current_v = "[layout_base]"
+
     elif aspect_ratio == "9:16":
         # Full Bleed 9:16 with Face Tracking / Manual horizontal crop offset
         if crop_x_percent is not None:
             crop_ratio_safe = max(0.0, min(1.0, float(crop_x_percent) / 100.0))
+            crop_x = f"(iw-ih*9/16)*{crop_ratio_safe:.3f}"
+        elif dynamic_cx is not None:
+            crop_x = _x_center("ih*9/16", face_cx)
         else:
             safe_cx = float(face_cx)
             if 0.46 <= safe_cx <= 0.54:
                 safe_cx = 0.50
             safe_cx = max(0.22, min(0.78, safe_cx))
             crop_ratio_safe = max(0.0, min(1.0, (safe_cx - 0.158) / 0.684))
+            crop_x = f"(iw-ih*9/16)*{crop_ratio_safe:.3f}"
         filters.append(
-            f"[v_pts]crop=ih*9/16:ih:(iw-ih*9/16)*{crop_ratio_safe:.3f}:0,scale=1080:1920:flags=lanczos[layout_base]"
+            f"[v_pts]crop=ih*9/16:ih:'{crop_x}':0,scale=1080:1920:flags=lanczos[layout_base]"
         )
         current_v = "[layout_base]"
 
@@ -230,7 +273,8 @@ def build_ffmpeg_filtergraph(
         if 0.46 <= safe_cx <= 0.54:
             safe_cx = 0.50
         safe_cx = max(0.15, min(0.85, safe_cx))
-        crop_11 = f"crop='min(iw,ih)':'min(iw,ih)':'max(0,min(iw-ih,iw*{safe_cx:.3f}-ih/2))':'(ih-min(iw,ih))/2',scale=1080:1080:flags=lanczos"
+        x_11 = _x_center("ih", safe_cx) if dynamic_cx else f"max(0,min(iw-ih,iw*{safe_cx:.3f}-ih/2))"
+        crop_11 = f"crop='min(iw,ih)':'min(iw,ih)':'{x_11}':'(ih-min(iw,ih))/2',scale=1080:1080:flags=lanczos"
         if background_style == "blurred":
             filters.append(
                 f"[v_pts]split=2[bg_raw][fg_raw];"
@@ -250,7 +294,8 @@ def build_ffmpeg_filtergraph(
         if 0.46 <= safe_cx <= 0.54:
             safe_cx = 0.50
         safe_cx = max(0.15, min(0.85, safe_cx))
-        crop_43 = f"crop='min(iw,ih*4/3)':'min(ih,iw*3/4)':'max(0,min(iw-ih*4/3,iw*{safe_cx:.3f}-(ih*4/3)/2))':'(ih-min(ih,iw*3/4))/2',scale=1080:810:flags=lanczos"
+        x_43 = _x_center("ih*4/3", safe_cx) if dynamic_cx else f"max(0,min(iw-ih*4/3,iw*{safe_cx:.3f}-(ih*4/3)/2))"
+        crop_43 = f"crop='min(iw,ih*4/3)':'min(ih,iw*3/4)':'{x_43}':'(ih-min(ih,iw*3/4))/2',scale=1080:810:flags=lanczos"
         if background_style == "blurred":
             filters.append(
                 f"[v_pts]split=2[bg_raw][fg_raw];"
@@ -270,7 +315,8 @@ def build_ffmpeg_filtergraph(
         if 0.46 <= safe_cx <= 0.54:
             safe_cx = 0.50
         safe_cx = max(0.15, min(0.85, safe_cx))
-        crop_169_land = f"crop='min(iw,ih*16/9)':'min(ih,iw*9/16)':'max(0,min(iw-ih*16/9,iw*{safe_cx:.3f}-(ih*16/9)/2))':'(ih-min(ih,iw*9/16))/2',scale=1920:1080:flags=lanczos"
+        x_169_land = _x_center("(ih*16/9)", safe_cx) if dynamic_cx else f"max(0,min(iw-ih*16/9,iw*{safe_cx:.3f}-(ih*16/9)/2))"
+        crop_169_land = f"crop='min(iw,ih*16/9)':'min(ih,iw*9/16)':'{x_169_land}':'(ih-min(ih,iw*9/16))/2',scale=1920:1080:flags=lanczos"
         filters.append(
             f"[v_pts]{crop_169_land}[layout_base]"
         )
@@ -282,7 +328,8 @@ def build_ffmpeg_filtergraph(
         if 0.46 <= safe_cx <= 0.54:
             safe_cx = 0.50
         safe_cx = max(0.15, min(0.85, safe_cx))
-        crop_169 = f"crop='min(iw,ih*16/9)':'min(ih,iw*9/16)':'max(0,min(iw-ih*16/9,iw*{safe_cx:.3f}-(ih*16/9)/2))':'(ih-min(ih,iw*9/16))/2',scale=1080:608:flags=lanczos"
+        x_169 = _x_center("(ih*16/9)", safe_cx) if dynamic_cx else f"max(0,min(iw-ih*16/9,iw*{safe_cx:.3f}-(ih*16/9)/2))"
+        crop_169 = f"crop='min(iw,ih*16/9)':'min(ih,iw*9/16)':'{x_169}':'(ih-min(ih,iw*9/16))/2',scale=1080:608:flags=lanczos"
         if background_style == "blurred":
             filters.append(
                 f"[v_pts]split=2[bg_raw][fg_raw];"

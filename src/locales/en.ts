@@ -464,6 +464,8 @@ export const en = {
     streamerNone: "Standard (Single Video)",
     streamerSplit: "Top Facecam / Bottom Gameplay",
     streamerPip: "> Corner Picture-in-Picture",
+    streamerDual: "Dual Speaker (Stacked)",
+    streamerDualHint: "Two people far apart (podcast/interview): each gets its own half, stacked top and bottom. Needs 9:16 and server rendering; otherwise the crop follows the main speaker.",
     facecamPositionLabel: "Facecam Position in Source:",
     facecamAuto: "Auto (AI Detect)",
     facecamBottomRight: "Bottom-Right",

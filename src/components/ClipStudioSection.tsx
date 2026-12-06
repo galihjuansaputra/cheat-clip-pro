@@ -2393,9 +2393,28 @@ export const ClipStudioSection: React.FC<ClipStudioSectionProps> = ({
               >
                 {t.studio.streamerPip}
               </button>
+              <button
+                type="button"
+                className={`streamer-btn ${streamerPreset === 'dual_face' ? 'active' : ''}`}
+                title={t.studio.streamerDualHint}
+                onClick={() => {
+                  setStreamerPreset('dual_face');
+                  const defaults = getDefaultPositions(aspectRatio, titleLineCount, 'none');
+                  setTitleYPercent(defaults.titleY);
+                  setSubtitleYPercent(defaults.subtitleY);
+                  setIsCustomTitleY(false);
+                }}
+              >
+                {t.studio.streamerDual}
+              </button>
             </div>
+            {streamerPreset === 'dual_face' && (
+              <p style={{ marginTop: '0.6rem', fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                {t.studio.streamerDualHint}
+              </p>
+            )}
 
-            {streamerPreset !== 'none' && (
+            {(streamerPreset === 'split_top_cam' || streamerPreset === 'pip_corner') && (
               <div className="streamer-facecam-position-wrap" style={{ marginTop: '0.85rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.45rem' }}>
                   <span style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
