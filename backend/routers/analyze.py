@@ -2070,6 +2070,7 @@ async def analyze_video(request: AnalyzeRequest):
                                             "summary": getattr(parsed, 'summary', ''),
                                             "clips": [
                                                 {
+                                                    **_clip_quality_fields(lambda k, d=None, _c=c: getattr(_c, k, d)),
                                                     "title": sanitize_first_person_title(getattr(c, 'title', ''), channel, lang=lang_code),
                                                     "start_time": getattr(c, 'start_time', 0.0),
                                                     "end_time": getattr(c, 'end_time', 0.0),
