@@ -168,6 +168,7 @@ export const ClipStudioTab: React.FC<ClipStudioTabProps> = ({
             videoId={result.video_id}
             allClips={result.clips}
             transcript={result.transcript || []}
+            compileMode={!!result.compile_mode}
             markedClips={markedClipsList}
             activeClip={activeClip}
             onStartRender={onStartRender}

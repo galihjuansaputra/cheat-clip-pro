@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import re
-from typing import Any, Dict, List
+from typing import Optional, Any, Dict, List
 from urllib.parse import urlparse
 
 import httpx
@@ -281,7 +281,10 @@ async def analyze_with_openai_compatible(
     model_name: str,
     prompt: str,
     timeout: float = 120.0,
-) -> VideoAnalysis:
+    system: Optional[str] = None,
+    return_raw: bool = False,
+    max_tokens: int = 16384,
+):
     """Executes a structured JSON video analysis request against a custom
     OpenAI-compatible endpoint using the standard /chat/completions contract.
 
@@ -304,11 +307,11 @@ async def analyze_with_openai_compatible(
     payload = {
         "model": selected_model,
         "messages": [
-            {"role": "system", "content": SYSTEM_INSTRUCTION},
+            {"role": "system", "content": system or SYSTEM_INSTRUCTION},
             {"role": "user", "content": prompt},
         ],
         "temperature": 0.2,
-        "max_tokens": 16384,
+        "max_tokens": max_tokens,
         "stream": True,
     }
 
@@ -372,7 +375,8 @@ async def analyze_with_openai_compatible(
         raise ValueError("OpenAI-compatible endpoint returned empty message content.")
 
     parsed_dict = _extract_json_object(content)
-    return VideoAnalysis.model_validate(parsed_dict)
+    # return_raw=True returns the JSON object for non-analysis passes (ranking, polishing).
+    return parsed_dict if return_raw else VideoAnalysis.model_validate(parsed_dict)
 
 
 async def fetch_custom_models(

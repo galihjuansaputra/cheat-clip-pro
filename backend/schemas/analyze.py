@@ -55,6 +55,7 @@ class AnalyzeRequest(BaseModel):
     proxy: Optional[str] = Field(None, description="Optional custom proxy URL")
     cookies: Optional[str] = Field(None, description="Optional user YouTube cookies from browser LocalStorage")
     transcript_language: Optional[str] = Field("id", description="Target transcript language for YouTube auto transcripts: 'id' or 'en'")
+    compile_mode: Optional[bool] = Field(False, description="Collect short 2-14s on-theme snippets (custom_prompt is the theme) for one stitched compilation video")
 
 class CustomModelTestRequest(BaseModel):
     base_url: str = Field(..., description="Base URL of the OpenAI-compatible endpoint (e.g. 'http://localhost:5000/v1')")
@@ -84,3 +85,4 @@ class AnalyzeResponse(BaseModel):
     model: Optional[str] = None
     video_url: Optional[str] = None
     source_type: Optional[str] = "youtube"
+    compile_mode: bool = False

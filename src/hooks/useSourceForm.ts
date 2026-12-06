@@ -52,6 +52,7 @@ export function useSourceForm() {
     return saved || 'gemini-2.0-flash';
   });
   const [customPrompt, setCustomPrompt] = useState<string>('');
+  const [compileMode, setCompileMode] = useState<boolean>(false);
   const [targetClipCount, setTargetClipCount] = useState<number>(() => {
     const val = localStorage.getItem('cheat_clip_target_clip_count');
     return val ? Number(val) : 10;
@@ -118,6 +119,8 @@ export function useSourceForm() {
     setSelectedModel,
     customPrompt,
     setCustomPrompt,
+    compileMode,
+    setCompileMode,
     targetClipCount,
     setTargetClipCount,
     clipCountMode,

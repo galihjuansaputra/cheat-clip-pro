@@ -229,7 +229,9 @@ async def analyze_with_openrouter(
     prompt: str,
     timeout: float = 120.0,
     max_tokens: int = 16384,
-) -> VideoAnalysis:
+    system: Optional[str] = None,
+    return_raw: bool = False,
+):
     """
     Executes a structured JSON video analysis request against OpenRouter.
     """
@@ -274,7 +276,7 @@ async def analyze_with_openrouter(
     payload = {
         "model": model_name,
         "messages": [
-            {"role": "system", "content": system_instruction},
+            {"role": "system", "content": system or system_instruction},
             {"role": "user", "content": prompt}
         ],
         "response_format": {"type": "json_object"},
@@ -344,5 +346,8 @@ async def analyze_with_openrouter(
         if parsed_dict is None:
             raise ValueError(f"Could not parse valid JSON from OpenRouter output: {content[:200]}...")
 
+        # return_raw=True returns the JSON object for non-analysis passes (ranking, polishing).
+        if return_raw:
+            return parsed_dict
         # Coerce and validate through VideoAnalysis model
         return VideoAnalysis.model_validate(parsed_dict)

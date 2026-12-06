@@ -51,6 +51,9 @@ from backend.services.openai_compatible_service import (
     test_custom_model,
 )
 from backend.security import mask_sensitive_text
+from backend.services import gemini_quota
+from backend.services.clip_passes import apply_polish, apply_rank, build_polish_prompt, build_rank_prompt
+from backend.services.llm_json import call_llm_json
 from backend.services.clip_boundaries import (
     apply_boundary_guards,
     order_by_quality,
@@ -1537,6 +1540,21 @@ async def analyze_video(request: AnalyzeRequest):
                 f"- Target duration range: {preset_info['target']}. Keep the clip length strictly around this window."
             )
 
+        compile_mode = bool(getattr(request, "compile_mode", False))
+        if compile_mode:
+            # Compilation: many short on-theme moments, stitched into one video at render time.
+            theme = (request.custom_prompt or "").strip() or "the funniest, most surprising, or most intense moments"
+            dur_range = "2-14s snippets"
+            min_target_duration = 2.0
+            max_target_duration = 14.0
+            duration_instruction = (
+                "COMPILATION MODE (short snippets for one stitched compilation video):\n"
+                f"- Theme: \"{theme}\". Collect EVERY short moment that clearly matches this theme.\n"
+                "- Each snippet is 2 to 14 seconds: one line or a short exchange that makes sense on its own.\n"
+                "- Each snippet starts and ends on complete thoughts and never overlaps another snippet.\n"
+                "- Skip moments that only loosely relate to the theme. Fewer, sharper snippets beat filler."
+            )
+
         target_info = compute_clip_targets(
             duration=duration,
             target_clip_count=request.target_clip_count,
@@ -1925,8 +1943,19 @@ async def analyze_video(request: AnalyzeRequest):
                             break
                 return
 
-            models_chain = cached_gemini_models_chain or ['gemini-2.0-flash']
+            full_chain = cached_gemini_models_chain or ['gemini-2.0-flash']
+            # Skip models whose quota ran out recently (in this or an earlier analysis).
+            models_chain = gemini_quota.available(full_chain)
+            if not models_chain:
+                out_state["quota_error"] = RuntimeError(
+                    "429 RESOURCE_EXHAUSTED: every Gemini model in the fallback chain is out of quota; try again later."
+                )
+                out_state["error"] = out_state["quota_error"]
+                return
+            auth_failed = False
             for idx, model_name in enumerate(models_chain):
+                if auth_failed:
+                    break
                 next_model_hint = models_chain[idx + 1] if idx + 1 < len(models_chain) else None
                 MAX_RETRIES = 2
                 MODEL_TIMEOUT_SEC = 120.0
@@ -2096,6 +2125,13 @@ async def analyze_video(request: AnalyzeRequest):
 
                         if any(x in err_str for x in ('429', 'quota', 'resource exhausted', 'rate limit')):
                             out_state["quota_error"] = e
+                            if gemini_quota.is_quota_error(err_str):
+                                cooldown = gemini_quota.mark_exhausted(model_name, str(e))
+                                logger.warning(f"{model_name} out of quota; skipping it for {int(cooldown // 60)} min.")
+                            break
+                        if gemini_quota.is_auth_error(err_str):
+                            # A rejected key fails on every model; stop the chain.
+                            auth_failed = True
                             break
                         if any(x in err_str for x in ('404', 'not found', 'not supported', '401', '403', 'invalid')):
                             break
@@ -2104,7 +2140,7 @@ async def analyze_video(request: AnalyzeRequest):
                         if not is_server_busy:
                             break
 
-                if next_model_hint is not None:
+                if next_model_hint is not None and not auth_failed:
                     yield _sse({
                         "step": 4,
                         "step_progress": 35,
@@ -2276,6 +2312,60 @@ async def analyze_video(request: AnalyzeRequest):
         # they are the first to be dropped when trimming to the requested count.
         collected_clips = order_by_quality(collected_clips)
 
+        # ── Follow-up passes: global ranking across the whole video, then boundary polish ──
+        llm_passes_enabled = os.getenv("CHEATCLIP_LLM_PASSES", "1").strip() != "0"
+        ai_produced = ai_clip_count > 0 and successful_model and "Fallback" not in str(successful_model)
+        if llm_passes_enabled and ai_produced and not encountered_quota_error and len(collected_clips) >= 2:
+            llm_kwargs = dict(
+                provider=api_provider,
+                gemini_client=gemini_client,
+                gemini_models=[successful_model] + [m for m in (cached_gemini_models_chain or []) if m != successful_model],
+                openrouter_key=openrouter_key,
+                openrouter_model=str(successful_model),
+                custom_base_url=custom_base_url,
+                custom_api_key=custom_api_key,
+                custom_model=custom_model,
+            )
+            pass_limit = len(collected_clips) if is_auto_clip_count else min(len(collected_clips), max_clips)
+
+            yield _sse({
+                "step": 4, "step_progress": 90, "overall_progress": 92,
+                "stage": "Global Editor Ranking",
+                "detail": f"Comparing {len(collected_clips)} candidates across the whole video...",
+                "model": successful_model,
+                "message": f"Ranking {len(collected_clips)} candidates across the whole video...",
+            })
+            rank_prompt = build_rank_prompt(
+                collected_clips, prompt_lines, pass_limit,
+                focus=(request.custom_prompt or "").strip(), language_name=lang_name,
+            )
+            rank_resp = await call_llm_json(rank_prompt, **llm_kwargs)
+            min_keep = max(1, min(len(collected_clips), min_acceptable))
+            collected_clips = apply_rank(collected_clips, rank_resp, min_keep=min_keep)
+            if rank_resp is None:
+                logger.info("Global ranking pass skipped (no usable response).")
+
+            polish_targets = collected_clips[:pass_limit]
+            polish_prompt, allowed = build_polish_prompt(
+                polish_targets, prompt_lines, min_target_duration, max_target_duration + boundary_grace,
+            )
+            if allowed:
+                yield _sse({
+                    "step": 4, "step_progress": 94, "overall_progress": 94,
+                    "stage": "Boundary Polish",
+                    "detail": f"Checking the first and last line of {len(allowed)} clips...",
+                    "model": successful_model,
+                    "message": f"Polishing clip boundaries for {len(allowed)} clips...",
+                })
+                polish_resp = await call_llm_json(polish_prompt, **llm_kwargs)
+                polished = apply_polish(
+                    polish_targets, polish_resp, prompt_lines, allowed,
+                    min_target_duration, max_target_duration + boundary_grace,
+                )
+                collected_clips = merge_and_deduplicate_clips(polished) + collected_clips[pass_limit:]
+                if any(c.get("global_rank") for c in collected_clips):
+                    collected_clips.sort(key=lambda c: (c.get("global_rank") is None, c.get("global_rank") or 0))
+
         # Enforce target upper bound for custom counts
         if not is_auto_clip_count and len(collected_clips) > max_clips:
             collected_clips = collected_clips[:target_count_num]
@@ -2421,6 +2511,7 @@ async def analyze_video(request: AnalyzeRequest):
         clean_summary = lowercase_hashtags_in_string(analysis_data.get("summary", ""))
 
         final_result = AnalyzeResponse(
+            compile_mode=compile_mode,
             video_id=video_id,
             title=title,
             channel=channel,

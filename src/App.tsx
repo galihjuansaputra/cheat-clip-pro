@@ -199,6 +199,7 @@ export default function App() {
     customModel: form.customModel,
     durationPref: form.durationPref,
     customPrompt: form.customPrompt,
+    compileMode: form.compileMode,
     targetClipCount: form.targetClipCount,
     clipCountMode: form.clipCountMode,
     subtitlesSource: form.subtitlesSource,
