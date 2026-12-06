@@ -22,6 +22,7 @@ from backend.config import (
 from backend.schemas.render import RenderBatchRequest, RenderSettingsModel
 from backend.services import render_cache
 from backend.video.audio_snap import find_pause_trims, shift_words
+from backend.services.caption_parser import words_for_range
 from backend.utils.text import is_twitch_url, extract_twitch_info, get_twitch_canonical_url, canonical_video_url
 
 RENDER_BATCHES: Dict[str, Dict[str, Any]] = {}
@@ -357,14 +358,20 @@ async def render_single_batch_clip(
         if subtitles_active or (display_title and settings.title_position != "none" and not skip_ass_title):
             words = []
             if subtitles_active:
-                words = await asyncio.to_thread(
-                    transcribe_clip_words,
-                    raw_path,
-                    transcript,
-                    start_t,
-                    end_t,
-                    target_lang
-                )
+                if (getattr(settings, "subtitle_source", None) or "whisper") == "captions":
+                    # Word timings from the captions are relative to start_t, like Whisper's.
+                    words = words_for_range(transcript or [], start_t, end_t)
+                    if words:
+                        clip_status["step_detail"] = "Memakai timing kata dari caption video (tanpa Whisper)..."
+                if not words:
+                    words = await asyncio.to_thread(
+                        transcribe_clip_words,
+                        raw_path,
+                        transcript,
+                        start_t,
+                        end_t,
+                        target_lang
+                    )
                 if trim_start or trim_end:
                     words = shift_words(words, trim_start, duration_sec)
             ass_filename = f"{batch_id}_clip_{idx}.ass"

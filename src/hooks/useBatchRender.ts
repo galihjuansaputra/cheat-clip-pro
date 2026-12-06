@@ -790,6 +790,7 @@ export function useBatchRender({
             crop_x_percent: settings.cropXPercent !== undefined ? settings.cropXPercent : null,
             subtitle_y_percent: settings.subtitleYPercent,
             subtitle_offset_seconds: settings.subtitleOffsetSeconds !== undefined ? settings.subtitleOffsetSeconds : 0.0,
+            subtitle_source: settings.subtitleSource || 'whisper',
             subtitle_position_mode: settings.subtitlePositionMode || 'bottom',
             subtitle_center_y_percent: settings.subtitleCenterYPercent !== undefined ? settings.subtitleCenterYPercent : 50.0,
             // Background Music

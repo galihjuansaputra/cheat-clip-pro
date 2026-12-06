@@ -40,6 +40,8 @@ from backend.utils.text import (
 )
 
 
+from backend.services.caption_parser import parse_json3
+
 def normalize_transcript(fetched_data) -> List[dict]:
     """Normalizes FetchedTranscript objects (using JSONFormatter or to_raw_data()),
     raw JSON strings, or dict lists into standard timestamped segment dictionaries.
@@ -72,10 +74,15 @@ def normalize_transcript(fetched_data) -> List[dict]:
 
     results = []
     for item in items:
+        extra = {}
         if isinstance(item, dict):
             text = html.unescape(str(item.get("text", ""))).strip()
             start = float(item.get("start", 0.0))
             dur = float(item.get("duration", 0.0))
+            # json3 captions carry word timings and reaction tags; keep them.
+            for key in ("words", "reactions"):
+                if item.get(key):
+                    extra[key] = item[key]
         else:
             text = html.unescape(getattr(item, "text", "")).strip()
             start = float(getattr(item, "start", 0.0))
@@ -85,7 +92,8 @@ def normalize_transcript(fetched_data) -> List[dict]:
             results.append({
                 "text": text,
                 "start": round(start, 2),
-                "duration": max(0.1, round(dur, 2))
+                "duration": max(0.1, round(dur, 2)),
+                **extra,
             })
 
     return results
@@ -609,15 +617,8 @@ def fetch_transcript_ytdlp(
                                 try:
                                     r = requests.get(json3_entry, proxies=p, timeout=8)
                                     if r.status_code == 200:
-                                        events = r.json().get('events', [])
-                                        result = []
-                                        for ev in events:
-                                            segs = ev.get('segs', [])
-                                            text = ''.join(s.get('utf8', '') for s in segs).strip()
-                                            if text:
-                                                start = ev.get('tStartMs', 0) / 1000.0
-                                                dur = ev.get('dDurationMs', 0) / 1000.0
-                                                result.append({'text': text, 'start': start, 'duration': dur})
+                                        # Keeps per-word timings and [Laughter]-style reaction tags.
+                                        result = parse_json3(r.json())
                                         if result:
                                             check = validate_transcript_language(result, expected_video_lang=expected_language)
                                             if not check['is_supported'] or check['mismatch_detected']:

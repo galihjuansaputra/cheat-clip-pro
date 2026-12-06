@@ -280,6 +280,7 @@ export interface StudioPreferences {
   titleXPercent?: number;
   subtitleYPercent?: number;
   subtitleOffsetSeconds?: number;
+  subtitleSource?: 'whisper' | 'captions';
   subtitleCenterYPercent?: number;
   isCustomTitleY?: boolean;
   bgmVolume?: number;
@@ -351,6 +352,7 @@ export const DEFAULT_STUDIO_PREFS: Required<StudioPreferences> = {
   titleXPercent: 50,
   subtitleYPercent: 21,
   subtitleOffsetSeconds: 0.0,
+  subtitleSource: 'whisper',
   subtitleCenterYPercent: 50,
   isCustomTitleY: false,
   bgmVolume: 25,
@@ -466,6 +468,7 @@ export const ClipStudioSection: React.FC<ClipStudioSectionProps> = ({
   const [titleXPercent, setTitleXPercent] = useState<number>(() => getSavedStudioPreferences().titleXPercent ?? DEFAULT_STUDIO_PREFS.titleXPercent);
   const [subtitleYPercent, setSubtitleYPercent] = useState<number>(() => getSavedStudioPreferences().subtitleYPercent ?? DEFAULT_STUDIO_PREFS.subtitleYPercent);
   const [subtitleOffsetSeconds, setSubtitleOffsetSeconds] = useState<number>(() => getSavedStudioPreferences().subtitleOffsetSeconds ?? DEFAULT_STUDIO_PREFS.subtitleOffsetSeconds);
+  const [subtitleSource, setSubtitleSource] = useState<'whisper' | 'captions'>(() => getSavedStudioPreferences().subtitleSource ?? DEFAULT_STUDIO_PREFS.subtitleSource ?? 'whisper');
   const [subtitlePositionMode, setSubtitlePositionMode] = useState<SubtitlePositionMode>(() => getSavedStudioPreferences().subtitlePositionMode ?? DEFAULT_STUDIO_PREFS.subtitlePositionMode);
   const [subtitleCenterYPercent, setSubtitleCenterYPercent] = useState<number>(() => getSavedStudioPreferences().subtitleCenterYPercent ?? DEFAULT_STUDIO_PREFS.subtitleCenterYPercent);
   const [isCustomTitleY, setIsCustomTitleY] = useState<boolean>(() => getSavedStudioPreferences().isCustomTitleY ?? DEFAULT_STUDIO_PREFS.isCustomTitleY);
@@ -1842,6 +1845,7 @@ export const ClipStudioSection: React.FC<ClipStudioSectionProps> = ({
       titleYPercent,
       subtitleYPercent,
       subtitleOffsetSeconds,
+      subtitleSource,
       subtitleCenterYPercent,
       isCustomTitleY,
       bgmVolume,
@@ -1880,6 +1884,7 @@ export const ClipStudioSection: React.FC<ClipStudioSectionProps> = ({
     titleYPercent,
     subtitleYPercent,
     subtitleOffsetSeconds,
+    subtitleSource,
     subtitleCenterYPercent,
     isCustomTitleY,
     bgmVolume,
@@ -1919,6 +1924,7 @@ export const ClipStudioSection: React.FC<ClipStudioSectionProps> = ({
     setSubtitleYPercent(DEFAULT_STUDIO_PREFS.subtitleYPercent);
     setSubtitleCenterYPercent(DEFAULT_STUDIO_PREFS.subtitleCenterYPercent);
     setSubtitleOffsetSeconds(DEFAULT_STUDIO_PREFS.subtitleOffsetSeconds);
+    setSubtitleSource('whisper');
     setIsCustomTitleY(DEFAULT_STUDIO_PREFS.isCustomTitleY);
     setBgmVolume(DEFAULT_STUDIO_PREFS.bgmVolume);
     setHookSfxVolume(DEFAULT_STUDIO_PREFS.hookSfxVolume);
@@ -3503,6 +3509,32 @@ export const ClipStudioSection: React.FC<ClipStudioSectionProps> = ({
                   </div>
                   <div style={{ marginTop: '0.35rem', fontSize: '0.72rem', color: 'var(--text-muted)' }}>
                     {subtitleOffsetSeconds < 0 ? (t.studio.syncEarlierHint || "◀ Nudged earlier: fixes captions lagging behind audio") : subtitleOffsetSeconds > 0 ? (t.studio.syncLaterHint || "▶ Nudged later: fixes captions appearing before speaker speaks") : (t.studio.syncDefaultHint || "Audio sync alignment. Nudge earlier if lagging, or later if rushing ahead.")}
+                  </div>
+                </div>
+
+                {/* Word timing source: Whisper per clip, or the video's own captions */}
+                <div className="studio-sub-toggle" style={{ marginTop: '0.85rem', flexDirection: 'column', alignItems: 'stretch' }}>
+                  <span className="sub-toggle-label" style={{ margin: '0 0 0.4rem 0' }}>
+                    {t.studio.subtitleSourceLabel}
+                  </span>
+                  <div className="toggle-pill-group" style={{ display: 'flex', gap: '0.35rem' }}>
+                    <button
+                      type="button"
+                      className={`toggle-pill ${subtitleSource === 'whisper' ? 'active' : ''}`}
+                      onClick={() => setSubtitleSource('whisper')}
+                    >
+                      {t.studio.subtitleSourceWhisper}
+                    </button>
+                    <button
+                      type="button"
+                      className={`toggle-pill ${subtitleSource === 'captions' ? 'active' : ''}`}
+                      onClick={() => setSubtitleSource('captions')}
+                    >
+                      {t.studio.subtitleSourceCaptions}
+                    </button>
+                  </div>
+                  <div style={{ marginTop: '0.35rem', fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                    {subtitleSource === 'captions' ? t.studio.subtitleSourceCaptionsHint : t.studio.subtitleSourceWhisperHint}
                   </div>
                 </div>
               </>

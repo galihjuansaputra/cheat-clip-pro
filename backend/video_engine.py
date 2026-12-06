@@ -787,6 +787,30 @@ def transcribe_local_video_file(
     target_language: Optional[str] = None
 ) -> List[Dict[str, Any]]:
     """
+    Transcribes a local video/audio file with the engine chosen by
+    LOCAL_TRANSCRIBE_PROVIDER (whisper, faster_whisper or groq), reusing a cached
+    transcript of the same file when available. Falls back to openai-whisper.
+    """
+    from backend.services.local_transcribe import transcribe_with_provider
+
+    p = Path(file_path)
+    if not p.exists():
+        raise FileNotFoundError(f"File not found: {p}")
+    return transcribe_with_provider(
+        p,
+        target_language,
+        TEMP_DIR / "transcript_cache",
+        fallback=lambda: _transcribe_with_openai_whisper(p, progress_callback, target_language),
+        progress=progress_callback,
+    )
+
+
+def _transcribe_with_openai_whisper(
+    file_path: Union[str, Path],
+    progress_callback=None,
+    target_language: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """
     Transcribes speech from a local video or audio file using OpenAI Whisper.
     Strictly focuses on Bahasa Indonesia or English.
     Returns standard transcript segments formatted as:
