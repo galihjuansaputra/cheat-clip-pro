@@ -71,6 +71,10 @@ class TranscriptLine(BaseModel):
     end: float
     text: str
     engagement: Optional[float] = None
+    # Word timings (absolute seconds) when the caption source or transcriber provides them.
+    words: Optional[List[dict]] = None
+    # Reaction tags found in captions, e.g. ["laughter", "applause"].
+    reactions: Optional[List[str]] = None
 
 class AnalyzeResponse(BaseModel):
     video_id: str

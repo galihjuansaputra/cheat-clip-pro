@@ -22,7 +22,8 @@ from backend.config import (
 from backend.schemas.render import RenderBatchRequest, RenderSettingsModel
 from backend.services import render_cache
 from backend.video.audio_snap import find_pause_trims, shift_words
-from backend.utils.text import is_twitch_url, extract_twitch_info, get_twitch_canonical_url, canonical_video_url
+from backend.services.caption_parser import words_for_range
+from backend.utils.text import is_twitch_url, extract_twitch_info, get_twitch_canonical_url, canonical_video_url, extract_video_id
 
 RENDER_BATCHES: Dict[str, Dict[str, Any]] = {}
 BATCH_REQUESTS: Dict[str, RenderBatchRequest] = {}
@@ -34,6 +35,48 @@ ACTIVE_BATCH_PROCESSES: Dict[str, set] = {}
 RENDER_CACHE_DIR = EXPORTS_DIR / ".render_cache"
 # Trim clip edges into the nearest audio pause (set CHEATCLIP_AUDIO_SNAP=0 to disable).
 AUDIO_SNAP_ENABLED = os.getenv("CHEATCLIP_AUDIO_SNAP", "1").strip() != "0"
+
+
+# video_id -> caption lines with per-word timings (json3). One fetch per video,
+# shared by every clip of a batch and later batches; [] means "none available".
+_CAPTION_WORD_LINES: Dict[str, List[Dict[str, Any]]] = {}
+_CAPTION_WORD_LOCKS: Dict[str, asyncio.Lock] = {}
+
+
+async def caption_word_lines(
+    target_url: str,
+    cookies_content: Optional[str] = None,
+    language: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Caption lines that carry word timings, fetched from the video's json3 track.
+
+    The analysis transcript can come from a source without word timings (the
+    transcript API tiers), which left "captions" subtitles falling back to
+    Whisper. This fetches the json3 track once per video when that happens.
+    """
+    if is_twitch_url(target_url or ""):
+        return []
+    vid = extract_video_id(target_url or "")
+    if not vid:
+        return []
+    if vid in _CAPTION_WORD_LINES:
+        return _CAPTION_WORD_LINES[vid]
+    lock = _CAPTION_WORD_LOCKS.setdefault(vid, asyncio.Lock())
+    async with lock:
+        if vid not in _CAPTION_WORD_LINES:
+            lines: List[Dict[str, Any]] = []
+            try:
+                from backend.services.youtube_service import fetch_transcript_ytdlp
+                from backend.utils.proxy import get_proxy_url
+                fetched = await asyncio.to_thread(
+                    fetch_transcript_ytdlp, vid, get_proxy_url(), cookies_content, language
+                )
+                if fetched and any(line.get("words") for line in fetched):
+                    lines = fetched
+            except Exception as e:
+                logger.warning(f"Caption word timings unavailable for {vid}: {e}")
+            _CAPTION_WORD_LINES[vid] = lines
+    return _CAPTION_WORD_LINES[vid]
 
 
 def batch_concurrency(settings: Optional[RenderSettingsModel]) -> int:
@@ -357,14 +400,24 @@ async def render_single_batch_clip(
         if subtitles_active or (display_title and settings.title_position != "none" and not skip_ass_title):
             words = []
             if subtitles_active:
-                words = await asyncio.to_thread(
-                    transcribe_clip_words,
-                    raw_path,
-                    transcript,
-                    start_t,
-                    end_t,
-                    target_lang
-                )
+                if (getattr(settings, "subtitle_source", None) or "whisper") == "captions":
+                    # Word timings from the captions are relative to start_t, like Whisper's.
+                    words = words_for_range(transcript or [], start_t, end_t)
+                    if not words:
+                        clip_status["step_detail"] = "Mengambil timing kata dari caption YouTube..."
+                        word_lines = await caption_word_lines(target_url, cookies_content, target_lang)
+                        words = words_for_range(word_lines, start_t, end_t)
+                    if words:
+                        clip_status["step_detail"] = "Memakai timing kata dari caption video (tanpa Whisper)..."
+                if not words:
+                    words = await asyncio.to_thread(
+                        transcribe_clip_words,
+                        raw_path,
+                        transcript,
+                        start_t,
+                        end_t,
+                        target_lang
+                    )
                 if trim_start or trim_end:
                     words = shift_words(words, trim_start, duration_sec)
             ass_filename = f"{batch_id}_clip_{idx}.ass"

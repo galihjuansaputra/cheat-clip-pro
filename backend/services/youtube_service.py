@@ -40,6 +40,8 @@ from backend.utils.text import (
 )
 
 
+from backend.services.caption_parser import parse_json3
+
 def normalize_transcript(fetched_data) -> List[dict]:
     """Normalizes FetchedTranscript objects (using JSONFormatter or to_raw_data()),
     raw JSON strings, or dict lists into standard timestamped segment dictionaries.
@@ -72,10 +74,15 @@ def normalize_transcript(fetched_data) -> List[dict]:
 
     results = []
     for item in items:
+        extra = {}
         if isinstance(item, dict):
             text = html.unescape(str(item.get("text", ""))).strip()
             start = float(item.get("start", 0.0))
             dur = float(item.get("duration", 0.0))
+            # json3 captions carry word timings and reaction tags; keep them.
+            for key in ("words", "reactions"):
+                if item.get(key):
+                    extra[key] = item[key]
         else:
             text = html.unescape(getattr(item, "text", "")).strip()
             start = float(getattr(item, "start", 0.0))
@@ -85,7 +92,8 @@ def normalize_transcript(fetched_data) -> List[dict]:
             results.append({
                 "text": text,
                 "start": round(start, 2),
-                "duration": max(0.1, round(dur, 2))
+                "duration": max(0.1, round(dur, 2)),
+                **extra,
             })
 
     return results
@@ -604,31 +612,94 @@ def fetch_transcript_ytdlp(
                         json3_entry = next((f['url'] for f in formats if f.get('ext') == 'json3'), None)
                         if json3_entry:
                             proxies_dict = {'http': proxy, 'https': proxy} if proxy else None
-                            attempts = [proxies_dict, None] if proxy else [None]
+                            # yt-dlp's own connection first: it sends the player session headers
+                            # and cookies. A bare requests.get of the timedtext URL is often
+                            # answered with 429 even when the video plays fine.
+                            attempts = ['ydl'] + ([proxies_dict, None] if proxy else [None])
                             for p in attempts:
                                 try:
-                                    r = requests.get(json3_entry, proxies=p, timeout=8)
-                                    if r.status_code == 200:
-                                        events = r.json().get('events', [])
-                                        result = []
-                                        for ev in events:
-                                            segs = ev.get('segs', [])
-                                            text = ''.join(s.get('utf8', '') for s in segs).strip()
-                                            if text:
-                                                start = ev.get('tStartMs', 0) / 1000.0
-                                                dur = ev.get('dDurationMs', 0) / 1000.0
-                                                result.append({'text': text, 'start': start, 'duration': dur})
+                                    if p == 'ydl':
+                                        payload = json.loads(ydl.urlopen(json3_entry).read().decode('utf-8', errors='replace'))
+                                    else:
+                                        r = requests.get(json3_entry, proxies=p, timeout=8)
+                                        if r.status_code != 200:
+                                            continue
+                                        payload = r.json()
+                                    if payload:
+                                        # Keeps per-word timings and [Laughter]-style reaction tags.
+                                        result = parse_json3(payload)
                                         if result:
                                             check = validate_transcript_language(result, expected_video_lang=expected_language)
                                             if not check['is_supported'] or check['mismatch_detected']:
                                                 logger.warning(f"yt-dlp caption track ({lang}) failed language validation: {check['error_message']}. Discarding.")
                                                 continue
-                                            logger.info(f"Transcript fetched via yt-dlp (lang={lang}, auto={is_auto}, proxy={'yes' if p else 'no'})")
+                                            logger.info(f"Transcript fetched via yt-dlp (lang={lang}, auto={is_auto}, via={'yt-dlp session' if p == 'ydl' else ('proxy' if p else 'direct')})")
                                             return result
                                 except Exception:
                                     continue
         except Exception as e:
             logger.warning(f"yt-dlp subtitle extraction failed (proxy={'yes' if proxy else 'no'}): {e}")
+    return _fetch_json3_with_subtitle_writer(video_id, proxy, cookies_content, expected_language)
+
+
+def _fetch_json3_with_subtitle_writer(
+    video_id: str,
+    proxy: Optional[str] = None,
+    cookies_content: Optional[str] = None,
+    expected_language: Optional[str] = None,
+) -> List[dict]:
+    """Last resort: let yt-dlp's subtitle writer download the json3 track.
+
+    With the mobile player clients above, YouTube often answers the timedtext
+    URL with 429; yt-dlp's default client returns a URL it accepts. Only the
+    caption file is written (no media), into a temporary folder.
+    """
+    import tempfile
+
+    if expected_language == 'en':
+        langs = ['en-orig', 'en', 'en-US', 'en-GB']
+    elif expected_language == 'id':
+        langs = ['id-orig', 'id', 'id-ID']
+    else:
+        langs = ['id-orig', 'id', 'id-ID', 'en-orig', 'en', 'en-US', 'en-GB']
+    with tempfile.TemporaryDirectory(prefix="ccp_subs_") as tmp, ephemeral_cookies_file(cookies_content) as temp_cookies:
+        eff_cookies = temp_cookies or get_effective_cookies_path()
+        opts = {
+            'skip_download': True,
+            'writesubtitles': True,
+            'writeautomaticsub': True,
+            'subtitleslangs': langs,
+            'subtitlesformat': 'json3',
+            'outtmpl': os.path.join(tmp, '%(id)s.%(ext)s'),
+            'quiet': True,
+            'no_warnings': True,
+            'proxy': proxy,
+            'socket_timeout': 10,
+        }
+        if eff_cookies:
+            opts['cookiefile'] = str(eff_cookies)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=True)
+        except Exception as e:
+            logger.warning(f"yt-dlp subtitle writer failed for {video_id}: {e}")
+            return []
+        for lang in langs:
+            path = os.path.join(tmp, f"{video_id}.{lang}.json3")
+            if not os.path.exists(path):
+                continue
+            try:
+                with open(path, encoding='utf-8') as fh:
+                    result = parse_json3(json.load(fh))
+            except Exception:
+                continue
+            if not result:
+                continue
+            check = validate_transcript_language(result, expected_video_lang=expected_language)
+            if not check['is_supported'] or check['mismatch_detected']:
+                continue
+            logger.info(f"Transcript fetched via yt-dlp subtitle writer (lang={lang})")
+            return result
     return []
 
 

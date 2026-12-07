@@ -1409,12 +1409,16 @@ async def analyze_video(request: AnalyzeRequest):
             ld   = line.get("duration", 0.0)
             le   = ls + ld
             score = get_average_heatmap_value(ls, le, heatmap)
-            enriched_transcript.append({
+            enriched_line = {
                 "start":      round(ls, 2),
                 "end":        round(le, 2),
                 "text":       line.get("text", ""),
                 "engagement": round(score, 3)
-            })
+            }
+            for key in ("words", "reactions"):
+                if line.get(key):
+                    enriched_line[key] = line[key]
+            enriched_transcript.append(enriched_line)
 
         # ── Mock short-circuit ───────────────────────────────────────────────
         if is_mock:
@@ -2412,7 +2416,9 @@ async def analyze_video(request: AnalyzeRequest):
                 start=float(line["start"]),
                 end=float(line["end"]),
                 text=line["text"],
-                engagement=line.get("engagement")
+                engagement=line.get("engagement"),
+                words=line.get("words"),
+                reactions=line.get("reactions"),
             )
             for line in enriched_transcript
         ]

@@ -141,6 +141,7 @@ export interface RenderSettings {
   cropXPercent?: number;
   subtitleYPercent?: number;
   subtitleOffsetSeconds?: number;
+  subtitleSource?: 'whisper' | 'captions';
   subtitlePositionMode?: SubtitlePositionMode;
   subtitleCenterYPercent?: number;
   selectedClips: ViralClip[];
