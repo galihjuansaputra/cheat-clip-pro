@@ -148,5 +148,19 @@ class TestPolish(unittest.TestCase):
         self.assertTrue(all(not c.get("polished") for c in out))
 
 
+class TestResponseSchema(unittest.TestCase):
+    def test_rank_and_polish_markers_survive_the_response_model(self):
+        from backend.schemas.analyze import ViralClip
+        c = ViralClip(title="t", start_time=1.0, end_time=20.0, hook_time=2.0, virality_score=80,
+                      key_quotes=[], transcript="x", global_rank=2, polished=True)
+        dumped = c.model_dump()
+        self.assertEqual(dumped["global_rank"], 2)
+        self.assertTrue(dumped["polished"])
+        plain = ViralClip(title="t", start_time=1.0, end_time=20.0, hook_time=2.0, virality_score=80,
+                          key_quotes=[], transcript="x").model_dump()
+        self.assertIsNone(plain["global_rank"])
+        self.assertFalse(plain["polished"])
+
+
 if __name__ == "__main__":
     unittest.main()

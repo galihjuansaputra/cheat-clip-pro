@@ -2482,6 +2482,8 @@ async def analyze_video(request: AnalyzeRequest):
                 caption_suggestion=caption_sug,
                 hashtag_suggestion=hashtag_sug,
                 quality_flags=list(raw_clip.get('quality_flags') or []),
+                global_rank=raw_clip.get('global_rank'),
+                polished=bool(raw_clip.get('polished')),
             ))
 
         # Enforce max constraint of ~200 clips for auto clip count
