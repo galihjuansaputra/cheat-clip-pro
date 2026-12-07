@@ -1,8 +1,9 @@
 """Reuse finished renders when the same clip is rendered again with the same settings.
 
 The cache key covers the source, the clip range and text, every render
-setting, the transcript lines inside the clip, and the size/mtime of any
-uploaded asset (music, sound effect, watermark), so changing any of them
+setting, the transcript lines inside the clip, the size/mtime of any
+uploaded asset (music, sound effect, watermark), and a fingerprint of the
+rendering code, so changing any of them (including updating the app)
 produces a fresh render.
 """
 
@@ -15,6 +16,32 @@ from typing import Any, Dict, List, Optional
 
 CACHE_SCHEMA = "render-v1"
 _ASSET_FIELDS = ("bgm_file_path", "hook_sfx_file_path", "watermark_file_path")
+_BACKEND_DIR = Path(__file__).resolve().parent.parent
+# Source files whose changes alter the rendered video.
+_ENGINE_SOURCES = (
+    "video_engine.py",
+    "video/*.py",
+    "services/render_service.py",
+    "services/caption_parser.py",
+    "services/local_transcribe.py",
+)
+_engine_fingerprint: Optional[str] = None
+
+
+def engine_fingerprint() -> str:
+    """Hash of the rendering code, computed once per process."""
+    global _engine_fingerprint
+    if _engine_fingerprint is None:
+        h = hashlib.sha256()
+        for pattern in _ENGINE_SOURCES:
+            for path in sorted(_BACKEND_DIR.glob(pattern)):
+                try:
+                    h.update(path.relative_to(_BACKEND_DIR).as_posix().encode("utf-8"))
+                    h.update(path.read_bytes())
+                except OSError:
+                    continue
+        _engine_fingerprint = h.hexdigest()[:16]
+    return _engine_fingerprint
 
 
 def _file_signature(path: Optional[str]) -> Optional[List[Any]]:
@@ -43,6 +70,7 @@ def render_cache_key(
     ]
     payload = {
         "schema": CACHE_SCHEMA,
+        "engine": engine_fingerprint(),
         "source": target_url,
         "start": round(start, 3),
         "end": round(end, 3),
