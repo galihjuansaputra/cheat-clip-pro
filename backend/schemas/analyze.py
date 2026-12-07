@@ -13,6 +13,8 @@ class ViralClip(BaseModel):
     caption_suggestion: str = Field(default="", description="Engaging social media caption suggestion attributing quotes or insights to the speaker.")
     hashtag_suggestion: str = Field(default="", description="Relevant hashtags suggestion (e.g. #hashtag1 #hashtag2)")
     quality_flags: List[str] = Field(default_factory=list, description="Boundary/quality warnings such as not_standalone, story_incomplete, intro_greeting")
+    global_rank: Optional[int] = Field(default=None, description="1-based rank from the whole-video editor pass; None when the clip was not picked or the pass did not run")
+    polished: bool = Field(default=False, description="True when the boundary-polish pass moved this clip's first or last line")
 
 class ViralClipGemini(BaseModel):
     title: str = Field(description="Catchy clip title, max 8 words, in the EXACT SAME LANGUAGE as the video transcript (STRICT ZERO-TRANSLATION RULE: English is English, Indonesian is Indonesian, Spanish is Spanish). NEVER use first-person pronouns ('I', 'me', 'my', 'myself', 'aku', 'saya'). Attribute to the person speaking by name, host/guest title, or use third-person objective framing so it does not look like the user's opinion.")
@@ -55,6 +57,7 @@ class AnalyzeRequest(BaseModel):
     proxy: Optional[str] = Field(None, description="Optional custom proxy URL")
     cookies: Optional[str] = Field(None, description="Optional user YouTube cookies from browser LocalStorage")
     transcript_language: Optional[str] = Field("id", description="Target transcript language for YouTube auto transcripts: 'id' or 'en'")
+    compile_mode: Optional[bool] = Field(False, description="Collect short 2-14s on-theme snippets (custom_prompt is the theme) for one stitched compilation video")
 
 class CustomModelTestRequest(BaseModel):
     base_url: str = Field(..., description="Base URL of the OpenAI-compatible endpoint (e.g. 'http://localhost:5000/v1')")
@@ -88,3 +91,4 @@ class AnalyzeResponse(BaseModel):
     model: Optional[str] = None
     video_url: Optional[str] = None
     source_type: Optional[str] = "youtube"
+    compile_mode: bool = False

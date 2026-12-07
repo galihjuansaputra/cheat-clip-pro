@@ -100,6 +100,8 @@ export const id: Translations = {
     findSpecificMoments: "Cari Momen Spesifik",
     optional: "(Opsional)",
     promptPlaceholder: "misal: cari momen lucu, topik kontroversial, atau penjelasan teknis",
+    compileModeLabel: "Mode kompilasi",
+    compileModeHint: "Mengumpulkan momen singkat 2–14 detik yang cocok dengan tema di atas, untuk dijahit jadi satu video kompilasi (render Merged).",
     targetClipCount: "Target Jumlah Klip",
     clipCountAuto: "Auto",
     clipCountCustom: "Kustom",

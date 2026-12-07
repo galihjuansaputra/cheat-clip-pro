@@ -73,6 +73,8 @@ export interface SourceInputTabProps {
   setDurationPref: (pref: '15s' | '30s' | '60s' | 'auto') => void;
   customPrompt: string;
   setCustomPrompt: (prompt: string) => void;
+  compileMode: boolean;
+  setCompileMode: (on: boolean) => void;
   targetClipCount: number;
   setTargetClipCount: (count: number) => void;
   clipCountMode: 'auto' | 'custom';
@@ -158,6 +160,8 @@ export const SourceInputTab: React.FC<SourceInputTabProps> = ({
   setDurationPref,
   customPrompt,
   setCustomPrompt,
+  compileMode,
+  setCompileMode,
   targetClipCount,
   setTargetClipCount,
   clipCountMode,
@@ -1524,6 +1528,19 @@ export const SourceInputTab: React.FC<SourceInputTabProps> = ({
                     disabled={loading}
                     style={{ height: '42px' }}
                   />
+                  <label style={{ display: 'flex', alignItems: 'flex-start', gap: '0.5rem', fontSize: '0.8rem', color: 'var(--text-secondary)', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={compileMode}
+                      onChange={(e) => setCompileMode(e.target.checked)}
+                      disabled={loading}
+                      style={{ marginTop: '0.15rem' }}
+                    />
+                    <span>
+                      <strong>{t.form.compileModeLabel}</strong>
+                      <span style={{ display: 'block', color: 'var(--text-muted)', fontSize: '0.72rem' }}>{t.form.compileModeHint}</span>
+                    </span>
+                  </label>
                 </div>
 
                 {/* Target Clip Count Selector & Slider */}

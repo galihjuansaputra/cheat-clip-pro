@@ -33,6 +33,7 @@ interface UseVideoAnalysisOptions {
   customModel: string;
   durationPref: '15s' | '30s' | '60s' | 'auto';
   customPrompt: string;
+  compileMode?: boolean;
   targetClipCount: number;
   clipCountMode: 'auto' | 'custom';
   subtitlesSource: 'youtube' | 'manual';
@@ -71,6 +72,7 @@ export function useVideoAnalysis({
   customModel,
   durationPref,
   customPrompt,
+  compileMode = false,
   targetClipCount,
   clipCountMode,
   subtitlesSource,
@@ -345,7 +347,7 @@ export function useVideoAnalysis({
     // Cache check for YouTube
     if (sourceMode === 'youtube' && videoId) {
       const effectiveCacheModel = apiProvider === 'openrouter' ? openRouterModel : selectedModel;
-      const promptSuffix = customPrompt.trim() ? `_prompt_${customPrompt.trim().replace(/[^a-zA-Z0-9]/g, '_')}` : '';
+      const promptSuffix = customPrompt.trim() ? `_prompt_${customPrompt.trim().replace(/[^a-zA-Z0-9]/g, '_')}` : '' + (compileMode ? '_compile' : '');
       const modelSuffix = `_prov_${apiProvider}_model_${effectiveCacheModel}`;
       const clipsSuffix = clipCountMode === 'auto' ? '_clips_auto' : `_clips_${targetClipCount}`;
       const langSuffix = subtitlesSource === 'youtube' ? `_lang_${transcriptLanguage}` : '';
@@ -440,6 +442,7 @@ export function useVideoAnalysis({
           custom_api_key: apiProvider === 'openai_compatible' ? (customApiKey.trim() || undefined) : undefined,
           custom_model: apiProvider === 'openai_compatible' ? customModel.trim() : undefined,
           custom_prompt: customPrompt.trim() || undefined,
+          compile_mode: compileMode || undefined,
           range_start: rangeStartSecs,
           range_end: rangeEndSecs,
           subtitles: subtitlesSource === 'manual' ? manualSubtitlesContent : undefined,
@@ -545,7 +548,7 @@ export function useVideoAnalysis({
       if (resultData.video_id) {
         try {
           const effectiveCacheModel = apiProvider === 'openrouter' ? openRouterModel : selectedModel;
-          const promptSuffix = customPrompt.trim() ? `_prompt_${customPrompt.trim().replace(/[^a-zA-Z0-9]/g, '_')}` : '';
+          const promptSuffix = customPrompt.trim() ? `_prompt_${customPrompt.trim().replace(/[^a-zA-Z0-9]/g, '_')}` : '' + (compileMode ? '_compile' : '');
           const modelSuffix = `_prov_${apiProvider}_model_${effectiveCacheModel}`;
           const clipsSuffix = clipCountMode === 'auto' ? '_clips_auto' : `_clips_${targetClipCount}`;
           const langSuffix = subtitlesSource === 'youtube' ? `_lang_${transcriptLanguage}` : '';
@@ -623,6 +626,7 @@ export function useVideoAnalysis({
     customApiKey,
     customModel,
     customPrompt,
+    compileMode,
     customRangeEnd,
     customRangeStart,
     durationPref,

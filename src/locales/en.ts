@@ -97,6 +97,8 @@ export const en = {
     findSpecificMoments: "Find Specific Moments",
     optional: "(Optional)",
     promptPlaceholder: "e.g., look for funny moments, controversial topics, technical explanation",
+    compileModeLabel: "Compilation mode",
+    compileModeHint: "Collects short 2–14s moments that match the theme above, to stitch into one compilation video (Merged render).",
     targetClipCount: "Target Clip Count",
     clipCountAuto: "Auto",
     clipCountCustom: "Custom",

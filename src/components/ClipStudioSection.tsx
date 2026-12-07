@@ -88,6 +88,7 @@ const CAPTION_STYLE_CONFIG: Record<CaptionStyle, { highlight: string; sample: [s
 interface ClipStudioSectionProps {
   videoUrl: string;
   videoId: string;
+  compileMode?: boolean;
   allClips: ViralClip[];
   markedClips: ViralClip[];
   activeClip: ViralClip | null;
@@ -378,6 +379,7 @@ function getSavedStudioPreferences(): Partial<StudioPreferences> {
 export const ClipStudioSection: React.FC<ClipStudioSectionProps> = ({
   videoUrl,
   videoId,
+  compileMode = false,
   allClips,
   markedClips,
   activeClip,
@@ -442,6 +444,10 @@ export const ClipStudioSection: React.FC<ClipStudioSectionProps> = ({
 
   // Multi-Segment Merged Render Mode
   const [renderMode, setRenderMode] = useState<'separate' | 'merged'>(() => getSavedStudioPreferences().renderMode ?? DEFAULT_STUDIO_PREFS.renderMode);
+  // A compilation analysis is meant to be stitched into one video.
+  useEffect(() => {
+    if (compileMode) setRenderMode('merged');
+  }, [compileMode, videoId]);
   const [compilationTitle, setCompilationTitle] = useState<string>('');
 
   // Custom Font Library State
