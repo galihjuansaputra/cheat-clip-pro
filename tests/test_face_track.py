@@ -124,7 +124,7 @@ class TestBuildTrack(unittest.TestCase):
 
     def test_follows_the_talking_face_in_a_group(self):
         quiet = [face(0.2, w=0.05, h=0.08), face(0.4, w=0.05, h=0.08)]
-        talker = dict(face(0.7, w=0.04, h=0.07), act=8.0, act_n=5)
+        talker = dict(face(0.7, w=0.04, h=0.07), act=8.0, act_n=6)
         s = samples_from([(4, quiet + [talker], False)])
         for x in s:
             for f in x["faces"]:
@@ -136,8 +136,8 @@ class TestBuildTrack(unittest.TestCase):
         self.assertTrue(all(abs(t - 0.7) < 1e-6 for t in targets))
 
     def test_switches_to_new_talker_only_after_hold(self):
-        a = lambda act: dict(face(0.3, w=0.06, h=0.1), act=act, act_n=5)
-        b = lambda act: dict(face(0.7, w=0.06, h=0.1), act=act, act_n=5)
+        a = lambda act: dict(face(0.3, w=0.06, h=0.1), act=act, act_n=6)
+        b = lambda act: dict(face(0.7, w=0.06, h=0.1), act=act, act_n=6)
         s = []
         for i in range(24):
             t = i / 4.0
@@ -149,13 +149,13 @@ class TestBuildTrack(unittest.TestCase):
         self.assertAlmostEqual(targets[-1], 0.7)
 
     def test_unclear_activity_falls_back_to_size_rule(self):
-        s = samples_from([(3, [dict(face(0.3, w=0.2, h=0.3), act=3.0, act_n=5),
-                               dict(face(0.7, w=0.06, h=0.1), act=2.8, act_n=5)], False)])
+        s = samples_from([(3, [dict(face(0.3, w=0.2, h=0.3), act=3.0, act_n=6),
+                               dict(face(0.7, w=0.06, h=0.1), act=2.8, act_n=6)], False)])
         self.assertTrue(all(abs(t - 0.3) < 1e-6 for t in follow_speaker(s)))
 
     def test_activity_needs_several_measurements(self):
-        self.assertIsNone(_clear_talker([dict(face(0.3), act=9.0, act_n=1), dict(face(0.7), act=0.1, act_n=5)]))
-        self.assertIsNotNone(_clear_talker([dict(face(0.3), act=9.0, act_n=3), dict(face(0.7), act=0.1, act_n=5)]))
+        self.assertIsNone(_clear_talker([dict(face(0.3), act=9.0, act_n=1), dict(face(0.7), act=0.1, act_n=6)]))
+        self.assertIsNotNone(_clear_talker([dict(face(0.3), act=9.0, act_n=6), dict(face(0.7), act=0.1, act_n=6)]))
 
     def test_annotate_activity_scores_moving_mouth(self):
         import numpy as np

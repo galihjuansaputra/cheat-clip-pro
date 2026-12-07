@@ -38,7 +38,7 @@ MOUTH_PATCH = (24, 12)    # width, height of the normalized mouth/eye patches
 ACT_EMA = 0.15            # smoothing of the per-face mouth activity (~1.6 s at 4 fps)
 ACT_MIN = 0.8             # below this nobody is clearly talking
 ACT_RATIO = 1.6           # the talker must beat the next face by this factor
-ACT_MIN_UPDATES = 3       # measurements needed before a face's activity is trusted
+ACT_MIN_UPDATES = 6       # measurements (~1.5 s) needed before a face's activity is trusted
 ACT_KEEP = 0.6            # stay on the current face while it keeps this share of the talker's activity
 FACECAM_EDGE = 0.2        # a webcam sits at least this far from the frame center
 
@@ -345,7 +345,11 @@ def follow_speaker(shot: Sequence[Dict[str, Any]], sample_fps: float = SAMPLE_FP
             continue
 
         miss_streak = 0
-        if biggest_other is not None and _area(biggest_other) > SWITCH_SIZE_RATIO * _area(current):
+        # With mouth activity available, a bigger face is not a reason to move:
+        # only a clear talker (handled above) may take the crop.
+        has_activity = any(f.get("act") is not None for f in faces)
+        if (not has_activity and biggest_other is not None
+                and _area(biggest_other) > SWITCH_SIZE_RATIO * _area(current)):
             challenger_streak += 1
         else:
             challenger_streak = 0
