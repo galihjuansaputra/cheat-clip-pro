@@ -13,6 +13,9 @@ from backend.video.face_track import (
     build_track,
     cx_expression,
     find_stationary_facecam,
+    ACT_MIN,
+    _clear_talker,
+    annotate_activity,
     follow_speaker,
     shot_keyframes,
     split_shots,
@@ -118,6 +121,76 @@ class TestBuildTrack(unittest.TestCase):
         track = build_track(s, fallback_cx=0.5)
         self.assertTrue(all(k[1] == 0.5 for k in track["keyframes"]))
         self.assertEqual(track["face_coverage"], 0.0)
+
+    def test_follows_the_talking_face_in_a_group(self):
+        quiet = [face(0.2, w=0.05, h=0.08), face(0.4, w=0.05, h=0.08)]
+        talker = dict(face(0.7, w=0.04, h=0.07), act=8.0, act_n=5)
+        s = samples_from([(4, quiet + [talker], False)])
+        for x in s:
+            for f in x["faces"]:
+                if f["cx"] != 0.7:
+                    f.setdefault("act", 0.5)
+                    f.setdefault("act_n", 5)
+        targets = follow_speaker(s)
+        # The smaller but talking face wins over the biggest face from the first sample.
+        self.assertTrue(all(abs(t - 0.7) < 1e-6 for t in targets))
+
+    def test_switches_to_new_talker_only_after_hold(self):
+        a = lambda act: dict(face(0.3, w=0.06, h=0.1), act=act, act_n=5)
+        b = lambda act: dict(face(0.7, w=0.06, h=0.1), act=act, act_n=5)
+        s = []
+        for i in range(24):
+            t = i / 4.0
+            talking_b = i >= 8
+            s.append({"t": t, "faces": [a(1.0 if talking_b else 6.0), b(6.0 if talking_b else 1.0)], "cut": False})
+        targets = follow_speaker(s)
+        self.assertAlmostEqual(targets[0], 0.3)
+        self.assertAlmostEqual(targets[9], 0.3)    # not yet: switch needs the hold time
+        self.assertAlmostEqual(targets[-1], 0.7)
+
+    def test_unclear_activity_falls_back_to_size_rule(self):
+        s = samples_from([(3, [dict(face(0.3, w=0.2, h=0.3), act=3.0, act_n=5),
+                               dict(face(0.7, w=0.06, h=0.1), act=2.8, act_n=5)], False)])
+        self.assertTrue(all(abs(t - 0.3) < 1e-6 for t in follow_speaker(s)))
+
+    def test_activity_needs_several_measurements(self):
+        self.assertIsNone(_clear_talker([dict(face(0.3), act=9.0, act_n=1), dict(face(0.7), act=0.1, act_n=5)]))
+        self.assertIsNotNone(_clear_talker([dict(face(0.3), act=9.0, act_n=3), dict(face(0.7), act=0.1, act_n=5)]))
+
+    def test_annotate_activity_scores_moving_mouth(self):
+        import numpy as np
+        rng = np.random.default_rng(0)
+        still = np.zeros((12, 24), np.float32)
+        samples = []
+        for i in range(10):
+            talking = rng.normal(0, 20, (12, 24)).astype(np.float32)
+            samples.append({"t": i / 4.0, "cut": False, "faces": [
+                dict(face(0.3), mouth_patch=talking, eye_patch=still.copy()),
+                dict(face(0.7), mouth_patch=still.copy(), eye_patch=still.copy()),
+            ]})
+        annotate_activity(samples)
+        last = samples[-1]["faces"]
+        self.assertGreater(last[0]["act"], ACT_MIN)
+        self.assertLess(last[1]["act"], 0.1)
+        self.assertNotIn("mouth_patch", last[0])
+        self.assertNotIn("_mp", last[0])
+
+    def test_head_motion_is_not_talking(self):
+        import numpy as np
+        rng = np.random.default_rng(1)
+        samples = []
+        for i in range(10):
+            moving = rng.normal(0, 20, (12, 24)).astype(np.float32)
+            samples.append({"t": i / 4.0, "cut": False, "faces": [
+                dict(face(0.3), mouth_patch=moving, eye_patch=moving.copy()),
+                dict(face(0.7), mouth_patch=np.zeros((12, 24), np.float32), eye_patch=np.zeros((12, 24), np.float32)),
+            ]})
+        annotate_activity(samples)
+        self.assertLess(samples[-1]["faces"][0]["act"], ACT_MIN)
+
+    def test_centered_static_face_is_not_a_facecam(self):
+        s = samples_from([(4, [face(0.45, 0.45, 0.1, 0.18)], False)])
+        self.assertIsNone(find_stationary_facecam(s))
 
     def test_stationary_facecam_found(self):
         s = samples_from([(4, [face(0.85, 0.8, 0.07, 0.11), face(0.4 + 0.0, 0.5)], False)])

@@ -32,6 +32,15 @@ SWITCH_SIZE_RATIO = 1.3
 DUAL_MIN_SEPARATION = 0.35
 DUAL_MIN_SHARE = 0.6
 MAX_KEYFRAMES = 80
+# Active-speaker detection: when several faces share a shot, the one whose mouth
+# moves most (relative to its own head motion) is treated as the speaker.
+MOUTH_PATCH = (24, 12)    # width, height of the normalized mouth/eye patches
+ACT_EMA = 0.15            # smoothing of the per-face mouth activity (~1.6 s at 4 fps)
+ACT_MIN = 0.8             # below this nobody is clearly talking
+ACT_RATIO = 1.6           # the talker must beat the next face by this factor
+ACT_MIN_UPDATES = 3       # measurements needed before a face's activity is trusted
+ACT_KEEP = 0.6            # stay on the current face while it keeps this share of the talker's activity
+FACECAM_EDGE = 0.2        # a webcam sits at least this far from the frame center
 
 Keyframe = Tuple[float, float]
 
@@ -57,12 +66,18 @@ def _make_detector(cv2_mod):
                     for f in faces:
                         x, y, w, h = (float(v) for v in f[0:4])
                         if w / fw >= MIN_FACE_WIDTH:
-                            found.append({
+                            item = {
                                 "cx": (x + w / 2.0) / fw,
                                 "cy": (y + h / 2.0) / fh,
                                 "w": w / fw,
                                 "h": h / fh,
-                            })
+                                "_box": (x, y, w, h),
+                            }
+                            if len(f) >= 14:
+                                # Landmarks: right eye, left eye, nose, mouth right, mouth left.
+                                item["_mouth"] = (float(f[10]), float(f[11]), float(f[12]), float(f[13]))
+                                item["_eyes"] = (float(f[4]), float(f[5]), float(f[6]), float(f[7]))
+                            found.append(item)
                 return found
 
             return detect
@@ -78,7 +93,8 @@ def _make_detector(cv2_mod):
                 min_sz = max(32, int(fh * 0.08))
                 faces = cascade.detectMultiScale(gray, 1.1, 6, minSize=(min_sz, min_sz))
                 return [
-                    {"cx": (x + w / 2.0) / fw, "cy": (y + h / 2.0) / fh, "w": w / fw, "h": h / fh}
+                    {"cx": (x + w / 2.0) / fw, "cy": (y + h / 2.0) / fh, "w": w / fw, "h": h / fh,
+                     "_box": (float(x), float(y), float(w), float(h))}
                     for (x, y, w, h) in faces
                 ]
             return detect_haar
@@ -108,6 +124,7 @@ def sample_video(video_path: str, sample_fps: float = SAMPLE_FPS) -> List[Dict[s
                 ok, frame = cap.retrieve()
                 if ok and frame is not None:
                     h, w = frame.shape[:2]
+                    full = frame
                     if w > DETECT_WIDTH:
                         frame = cv2.resize(frame, (DETECT_WIDTH, int(h * DETECT_WIDTH / w)))
                     small = cv2.resize(frame, (64, 36))
@@ -123,11 +140,105 @@ def sample_video(video_path: str, sample_fps: float = SAMPLE_FPS) -> List[Dict[s
                         faces = detect(frame)
                     except Exception:
                         faces = []
+                    if len(faces) >= 2:
+                        # Mouth patches come from the full-resolution frame: in wide
+                        # group shots faces are only ~25 px at detection size.
+                        gray = cv2.cvtColor(full, cv2.COLOR_BGR2GRAY)
+                        scale = full.shape[1] / float(frame.shape[1])
+                        for f in faces:
+                            _attach_patches(cv2, gray, f, scale)
+                    for f in faces:
+                        for k in ("_box", "_mouth", "_eyes"):
+                            f.pop(k, None)
                     samples.append({"t": idx / fps, "faces": faces, "cut": cut})
             idx += 1
     finally:
         cap.release()
+    annotate_activity(samples)
     return samples
+
+
+def _attach_patches(cv2_mod, gray, f: Dict[str, Any], scale: float = 1.0) -> None:
+    """Store small normalized mouth and eye-band patches on a face (numpy arrays)."""
+    import numpy as np
+
+    x, y, w, h = (v * scale for v in f["_box"])
+    if "_mouth" in f:
+        mrx, mry, mlx, mly = (v * scale for v in f["_mouth"])
+        mx0, mx1 = min(mrx, mlx) - 0.08 * w, max(mrx, mlx) + 0.08 * w
+        my = (mry + mly) / 2.0
+        my0, my1 = my - 0.12 * h, my + 0.16 * h
+        erx, ery, elx, ely = (v * scale for v in f["_eyes"])
+        ex0, ex1 = min(erx, elx) - 0.1 * w, max(erx, elx) + 0.1 * w
+        ey = (ery + ely) / 2.0
+        ey0, ey1 = ey - 0.1 * h, ey + 0.1 * h
+    else:
+        mx0, mx1, my0, my1 = x + 0.25 * w, x + 0.75 * w, y + 0.65 * h, y + 0.95 * h
+        ex0, ex1, ey0, ey1 = x + 0.15 * w, x + 0.85 * w, y + 0.25 * h, y + 0.45 * h
+    gh, gw = gray.shape[:2]
+
+    def patch(x0, x1, y0, y1):
+        x0, x1 = int(max(0, x0)), int(min(gw, x1))
+        y0, y1 = int(max(0, y0)), int(min(gh, y1))
+        if x1 - x0 < 4 or y1 - y0 < 3:
+            return None
+        p = cv2_mod.resize(gray[y0:y1, x0:x1], MOUTH_PATCH).astype(np.float32)
+        return p - float(p.mean())
+
+    f["mouth_patch"] = patch(mx0, mx1, my0, my1)
+    f["eye_patch"] = patch(ex0, ex1, ey0, ey1)
+
+
+def annotate_activity(samples: Sequence[Dict[str, Any]]) -> None:
+    """Give each face a smoothed mouth-activity score `act` and drop the patches.
+
+    Faces are matched to the nearest face of the previous sample. Activity is how
+    much the mouth patch changed minus how much the eye band changed, so nodding
+    or walking does not count as talking. Only computed when a sample has 2+ faces.
+    """
+    import numpy as np
+
+    prev: List[Dict[str, Any]] = []
+    for s in samples:
+        faces = s.get("faces") or []
+        if s.get("cut"):
+            prev = []
+        for f in faces:
+            mp, ep = f.pop("mouth_patch", None), f.pop("eye_patch", None)
+            match = None
+            best = 1e9
+            for g in prev:
+                d = abs(g["cx"] - f["cx"]) + abs(g["cy"] - f["cy"])
+                if d < best and abs(g["cx"] - f["cx"]) < 0.06 and abs(g["cy"] - f["cy"]) < 0.1:
+                    best, match = d, g
+            raw = None
+            if match is not None and mp is not None and match.get("_mp") is not None:
+                mouth_change = float(np.mean(np.abs(mp - match["_mp"])))
+                eye_change = 0.0
+                if ep is not None and match.get("_ep") is not None:
+                    eye_change = float(np.mean(np.abs(ep - match["_ep"])))
+                raw = max(0.0, mouth_change - eye_change)
+            prev_act = match.get("act") if match is not None else None
+            n = match.get("act_n", 0) if match is not None else 0
+            if raw is None:
+                act = prev_act
+            elif prev_act is None:
+                # Start from zero so one noisy first measurement cannot win.
+                act, n = ACT_EMA * raw, 1
+            else:
+                act, n = ACT_EMA * raw + (1.0 - ACT_EMA) * prev_act, n + 1
+            if act is not None:
+                f["act"] = round(act, 3)
+                f["act_n"] = n
+            f["_mp"], f["_ep"] = mp, ep
+        # Patches are only needed by the next sample.
+        for g in prev:
+            g.pop("_mp", None)
+            g.pop("_ep", None)
+        prev = faces
+    for g in prev:
+        g.pop("_mp", None)
+        g.pop("_ep", None)
 
 
 def split_shots(samples: Sequence[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
@@ -147,6 +258,35 @@ def _primary_score(f: Dict[str, float]) -> float:
     return _area(f) * (1.0 - 0.35 * abs(f["cx"] - 0.5))
 
 
+def _clear_talker(faces: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The face whose mouth clearly moves most, or None when it is not clear."""
+    scored = sorted(
+        (f for f in faces if f.get("act") is not None and f.get("act_n", ACT_MIN_UPDATES) >= ACT_MIN_UPDATES),
+        key=lambda f: f["act"], reverse=True,
+    )
+    if len(faces) < 2 or not scored:
+        return None
+    top = scored[0]
+    second = scored[1]["act"] if len(scored) > 1 else 0.0
+    if top["act"] >= ACT_MIN and top["act"] >= ACT_RATIO * max(second, 0.5):
+        return top
+    return None
+
+
+def _first_talker(shot: Sequence[Dict[str, Any]], start: int, faces: Sequence[Dict[str, Any]], lookahead: int) -> Optional[Dict[str, Any]]:
+    """Pick the opening face from whoever talks first in the next few samples.
+
+    Activity needs a couple of samples to build up, so at the start of a shot
+    nobody is a clear talker yet; the clip is processed offline, so look ahead.
+    """
+    for s in shot[start:start + lookahead]:
+        talker = _clear_talker(s.get("faces") or [])
+        if talker is not None:
+            near = [f for f in faces if abs(f["cx"] - talker["cx"]) < 0.12 and abs(f["cy"] - talker["cy"]) < 0.2]
+            return max(near, key=_area) if near else None
+    return None
+
+
 def follow_speaker(shot: Sequence[Dict[str, Any]], sample_fps: float = SAMPLE_FPS) -> List[Optional[float]]:
     """Per-sample target cx for one shot, sticking to one face until another clearly dominates.
 
@@ -157,18 +297,41 @@ def follow_speaker(shot: Sequence[Dict[str, Any]], sample_fps: float = SAMPLE_FP
     challenger_streak = 0
     miss_streak = 0
     targets: List[Optional[float]] = []
-    for s in shot:
+    for i, s in enumerate(shot):
         faces = s.get("faces") or []
         if not faces:
             miss_streak += 1
             targets.append(locked["cx"] if locked else None)
             continue
         if locked is None:
-            locked = max(faces, key=_primary_score)
+            locked = _first_talker(shot, i, faces, len(shot)) or max(faces, key=_primary_score)
             targets.append(locked["cx"])
             continue
         near = [f for f in faces if abs(f["cx"] - locked["cx"]) < 0.12 and abs(f["cy"] - locked["cy"]) < 0.2]
         current = max(near, key=_area) if near else None
+
+        talker = _clear_talker(faces)
+        if talker is not None:
+            # Someone is clearly talking: follow them, but only switch away from the
+            # current face once the talker has stayed ahead for the hold time.
+            if current is not None and (
+                talker is current or (current.get("act") or 0.0) >= ACT_KEEP * talker["act"]
+            ):
+                miss_streak = 0
+                challenger_streak = 0
+                locked = current
+            elif current is None and miss_streak + 1 < hold_n:
+                miss_streak += 1
+            else:
+                miss_streak = 0
+                challenger_streak += 1
+                if challenger_streak >= hold_n:
+                    locked = talker
+                    challenger_streak = 0
+                elif current is not None:
+                    locked = current
+            targets.append(locked["cx"])
+            continue
         others = [f for f in faces if f is not current]
         biggest_other = max(others, key=_area) if others else None
 
@@ -331,7 +494,12 @@ def find_stationary_facecam(samples: Sequence[Dict[str, Any]], min_share: float 
             best = near
     if len(best) < max(4, int(len(samples) * min_share)):
         return None
-    return {k: round(float(median(f[k] for f in best)), 4) for k in ("cx", "cy", "w", "h")}
+    cam = {k: round(float(median(f[k] for f in best)), 4) for k in ("cx", "cy", "w", "h")}
+    # A webcam overlay sits toward an edge or corner. A still face near the center
+    # is just a static camera on a seated speaker (interviews, podcasts).
+    if abs(cam["cx"] - 0.5) < FACECAM_EDGE and abs(cam["cy"] - 0.5) < FACECAM_EDGE:
+        return None
+    return cam
 
 
 def cx_expression(keyframes: Sequence[Keyframe]) -> str:
