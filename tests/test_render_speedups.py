@@ -80,6 +80,12 @@ class TestRenderCache(unittest.TestCase):
             Path(bgm).write_bytes(b"longer music file")
             self.assertNotEqual(k1, render_cache.render_cache_key("u", self.CLIP, settings, [], 1))
 
+
+    def test_engine_code_change_invalidates_key(self):
+        k1 = render_cache.render_cache_key("u", self.CLIP, {}, [], 1)
+        with mock.patch.object(render_cache, "_engine_fingerprint", "different-code"):
+            self.assertNotEqual(k1, render_cache.render_cache_key("u", self.CLIP, {}, [], 1))
+        self.assertTrue(render_cache.engine_fingerprint())
     def test_transcript_outside_clip_does_not_change_key(self):
         t1 = [{"start": 12.0, "end": 14.0, "text": "inside"}]
         t2 = t1 + [{"start": 300.0, "end": 302.0, "text": "far away"}]
