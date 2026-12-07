@@ -467,6 +467,8 @@ export const id: Translations = {
     streamerNone: "Standar (Video Tunggal)",
     streamerSplit: "Facecam Atas / Gameplay Bawah",
     streamerPip: "> Sudut Picture-in-Picture",
+    streamerDual: "Dua Pembicara (Atas/Bawah)",
+    streamerDualHint: "Dua orang yang berjauhan (podcast/wawancara): masing-masing dapat setengah layar, ditumpuk atas-bawah. Butuh 9:16 dan render server; selain itu crop mengikuti pembicara utama.",
     facecamPositionLabel: "Posisi Facecam di Sumber Video:",
     facecamAuto: "Otomatis (Deteksi AI)",
     facecamBottomRight: "Kanan Bawah",
