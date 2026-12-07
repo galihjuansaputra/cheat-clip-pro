@@ -52,25 +52,47 @@ def extract_reactions(text: str) -> Tuple[str, List[str]]:
     return cleaned, kinds
 
 
-def _event_words(ev: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _event_words(ev: Dict[str, Any], spread_multi: bool = False) -> List[Dict[str, Any]]:
     """Words of one event with absolute start times (seconds).
 
-    Only auto-captions time each word (one token per segment, with
-    tOffsetMs). Manual captions put a whole line in one segment; those events
-    return [] rather than invented word times.
+    Auto-captions time each word (one token per segment, with tOffsetMs).
+    Manual captions put a whole line in one segment; those events return []
+    rather than invented word times. In an auto-caption document
+    (`spread_multi`), the odd segment that holds several tokens gets its tokens
+    spread evenly until the next segment, instead of dropping the whole line.
     """
     base = float(ev.get("tStartMs", 0) or 0) / 1000.0
-    words = []
+    ev_end = base + float(ev.get("dDurationMs", 0) or 0) / 1000.0
+    segs = []
     for seg in ev.get("segs") or []:
-        raw = html.unescape(str(seg.get("utf8", "")))
-        tokens = raw.split()
-        if not tokens:
+        tokens = html.unescape(str(seg.get("utf8", ""))).split()
+        if tokens:
+            segs.append((base + float(seg.get("tOffsetMs", 0) or 0) / 1000.0, tokens))
+    words = []
+    for i, (start, tokens) in enumerate(segs):
+        if len(tokens) == 1:
+            words.append({"word": tokens[0], "start": round(start, 3)})
             continue
-        if len(tokens) > 1:
+        if not spread_multi:
             return []
-        offset = float(seg.get("tOffsetMs", 0) or 0) / 1000.0
-        words.append({"word": tokens[0], "start": round(base + offset, 3)})
+        nxt = segs[i + 1][0] if i + 1 < len(segs) else max(ev_end, start + 0.25 * len(tokens))
+        step = max(0.05, (nxt - start) / len(tokens))
+        for k, tok in enumerate(tokens):
+            words.append({"word": tok, "start": round(start + k * step, 3)})
     return words
+
+
+def _is_auto_caption_doc(events: List[Dict[str, Any]]) -> bool:
+    """Auto-captions split almost every word into its own segment; manual ones do not."""
+    single = multi = 0
+    for ev in events:
+        for seg in ev.get("segs") or []:
+            n = len(html.unescape(str(seg.get("utf8", ""))).split())
+            if n == 1:
+                single += 1
+            elif n > 1:
+                multi += 1
+    return single >= 20 and single >= 4 * multi
 
 
 def parse_json3(data: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -82,6 +104,7 @@ def parse_json3(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     events = [ev for ev in (data or {}).get("events") or [] if ev.get("segs")]
     lines: List[Dict[str, Any]] = []
     prev_text = ""
+    auto_doc = _is_auto_caption_doc(events)
     for ev in events:
         text_raw = html.unescape("".join(str(s.get("utf8", "")) for s in ev.get("segs") or []))
         if not text_raw.strip():
@@ -94,7 +117,7 @@ def parse_json3(data: Dict[str, Any]) -> List[Dict[str, Any]]:
         if not text and not reactions:
             continue
         words = []
-        for w in _event_words(ev):
+        for w in _event_words(ev, spread_multi=auto_doc):
             clean, w_reactions = extract_reactions(w["word"])
             if clean and not w_reactions:
                 words.append({"word": clean, "start": w["start"]})

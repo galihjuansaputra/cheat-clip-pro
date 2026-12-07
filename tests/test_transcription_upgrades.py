@@ -1,3 +1,4 @@
+import asyncio
 import os
 import sys
 import tempfile
@@ -80,6 +81,51 @@ class TestManualCaptions(unittest.TestCase):
         lines = parse_json3(JSON3) + [{"text": "tanpa timing", "start": 7.5, "duration": 2.0}]
         self.assertEqual(words_for_range(lines, 2.0, 9.0), [])
         self.assertTrue(words_for_range(lines, 2.0, 7.0))
+
+
+class TestAutoCaptionMultiTokenSegments(unittest.TestCase):
+    def test_multi_token_segment_is_spread_in_auto_doc(self):
+        single = [{"tStartMs": i * 1000, "dDurationMs": 1000,
+                   "segs": [{"utf8": f"w{i}a"}, {"utf8": f" w{i}b", "tOffsetMs": 500}]} for i in range(15)]
+        odd = {"tStartMs": 20000, "dDurationMs": 2000,
+               "segs": [{"utf8": "Kalista ikut naik"}, {"utf8": " juga", "tOffsetMs": 1500}]}
+        lines = parse_json3({"events": single + [odd]})
+        words = lines[-1]["words"]
+        self.assertEqual([w["word"] for w in words], ["Kalista", "ikut", "naik", "juga"])
+        self.assertEqual([w["start"] for w in words], [20.0, 20.5, 21.0, 21.5])
+        self.assertTrue(words_for_range(lines, 0.0, 22.0))
+
+    def test_manual_doc_still_gets_no_words(self):
+        data = {"events": [{"tStartMs": i * 3000, "dDurationMs": 3000, "segs": [{"utf8": f"kalimat manual nomor {i}"}]}
+                           for i in range(30)]}
+        self.assertTrue(all("words" not in ln for ln in parse_json3(data)))
+
+
+class TestCaptionWordLines(unittest.TestCase):
+    def setUp(self):
+        from backend.services import render_service
+        self.rs = render_service
+        render_service._CAPTION_WORD_LINES.clear()
+
+    def test_fetches_once_per_video_and_caches(self):
+        fetched = [{"text": "halo", "start": 0.0, "duration": 1.0,
+                    "words": [{"word": "halo", "start": 0.0, "end": 1.0}]}]
+        with mock.patch("backend.services.youtube_service.fetch_transcript_ytdlp", return_value=fetched) as f:
+            a = asyncio.run(self.rs.caption_word_lines("https://www.youtube.com/watch?v=BgKpSJoqs9Q"))
+            b = asyncio.run(self.rs.caption_word_lines("https://youtu.be/BgKpSJoqs9Q"))
+        self.assertEqual(a, fetched)
+        self.assertEqual(b, fetched)
+        self.assertEqual(f.call_count, 1)
+
+    def test_lines_without_words_are_not_used(self):
+        with mock.patch("backend.services.youtube_service.fetch_transcript_ytdlp",
+                        return_value=[{"text": "x", "start": 0.0, "duration": 1.0}]):
+            self.assertEqual(asyncio.run(self.rs.caption_word_lines("https://www.youtube.com/watch?v=BgKpSJoqs9Q")), [])
+
+    def test_non_youtube_url_skips_fetch(self):
+        with mock.patch("backend.services.youtube_service.fetch_transcript_ytdlp") as f:
+            self.assertEqual(asyncio.run(self.rs.caption_word_lines("https://www.twitch.tv/videos/123")), [])
+        f.assert_not_called()
 
 
 class TestWordsForRange(unittest.TestCase):
