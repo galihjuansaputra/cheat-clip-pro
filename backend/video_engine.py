@@ -346,9 +346,10 @@ def check_encoder_support(encoder_name: str) -> bool:
 
 
 ENCODER_CONFIGS: Dict[str, Tuple[str, List[str]]] = {
-    "nvenc": ("h264_nvenc", ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23"]),
+    # maxrate/bufsize cap bitrate spikes on high-motion scenes in quality-targeted modes.
+    "nvenc": ("h264_nvenc", ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23", "-maxrate", "12M", "-bufsize", "24M"]),
     "amf": ("h264_amf", ["-c:v", "h264_amf", "-quality", "speed", "-rc", "cbr", "-b:v", "6M"]),
-    "qsv": ("h264_qsv", ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23", "-look_ahead", "0"]),
+    "qsv": ("h264_qsv", ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23", "-look_ahead", "0", "-maxrate", "12M", "-bufsize", "24M"]),
     "cpu": ("libx264", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-threads", "2"]),
 }
 
@@ -463,6 +464,33 @@ def resolve_encoder(user_selection: Optional[str] = "auto") -> Tuple[str, List[s
             return codec, args
 
     return get_preferred_video_encoder()
+
+
+# Hardware encoders that failed with an encoder/device error in this process. Later
+# renders skip straight to CPU instead of failing on the GPU once per clip.
+_BROKEN_HW_ENCODERS: set = set()
+_HW_ENCODER_ERROR_MARKERS = (
+    "nvenc", "amf", "qsv", "no capable devices", "cannot load", "openencodesession",
+    "error initializing output stream", "device creation failed", "no device available",
+    "driver does not support", "unsupported device", "mfx", "cuda",
+)
+
+
+def is_hw_encoder_error(err_text: str) -> bool:
+    low = (err_text or "").lower()
+    return any(m in low for m in _HW_ENCODER_ERROR_MARKERS)
+
+
+def mark_hw_encoder_broken(codec_name: str) -> None:
+    if codec_name and codec_name != "libx264":
+        _BROKEN_HW_ENCODERS.add(codec_name)
+
+
+def usable_encoder(codec_name: str, codec_args: List[str]) -> Tuple[str, List[str]]:
+    """Swap a hardware encoder that already failed in this process for the CPU encoder."""
+    if codec_name in _BROKEN_HW_ENCODERS:
+        return ENCODER_CONFIGS["cpu"]
+    return codec_name, codec_args
 
 
 ACTIVE_ENCODER_NAME, ACTIVE_ENCODER_ARGS = get_preferred_video_encoder()
@@ -1844,20 +1872,23 @@ def clean_caption_text(text: str) -> str:
     return t
 
 _STABLE_MODEL = None
+# Clips can render in parallel; load the model once and run one inference at a time.
+_STABLE_LOCK = threading.Lock()
 
 def _stable_words(video_path, language):
     global _STABLE_MODEL
     import stable_whisper
-    if _STABLE_MODEL is None:
-        import torch
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        _STABLE_MODEL = stable_whisper.load_model("turbo", device=device)
-    result = _STABLE_MODEL.transcribe(
-        video_path,
-        language=language,
-        condition_on_previous_text=False,
-        word_timestamps=True,
-    )
+    with _STABLE_LOCK:
+        if _STABLE_MODEL is None:
+            import torch
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            _STABLE_MODEL = stable_whisper.load_model("turbo", device=device)
+        result = _STABLE_MODEL.transcribe(
+            video_path,
+            language=language,
+            condition_on_previous_text=False,
+            word_timestamps=True,
+        )
     words = []
     for seg in result.segments:
         for w in seg.words:
@@ -3685,7 +3716,9 @@ def render_clip_to_mp4(
     crop_x_percent: Optional[float] = None,
     title_x_percent: Optional[float] = 50.0,
     progress_callback: Optional[Callable[[float], None]] = None,
-    on_process_spawned: Optional[Callable[[subprocess.Popen], None]] = None
+    on_process_spawned: Optional[Callable[[subprocess.Popen], None]] = None,
+    source_offset: float = 0.0,
+    source_duration: Optional[float] = None,
 ) -> str:
     """
     Renders the final 1080x1920 short-form video with layout, aspect ratio, titles, subtitles,
@@ -3728,6 +3761,14 @@ def render_clip_to_mp4(
     if crop_x_percent is None and wants_track:
         from backend.video.face_track import analyze_clip
         face_track = analyze_clip(video_path)
+        if face_track and source_offset > 0:
+            # Keyframe times are relative to the file; the render starts source_offset later.
+            keys = face_track.get("keyframes") or []
+            before = [x for t, x in keys if t <= source_offset]
+            shifted = [(round(t - source_offset, 3), x) for t, x in keys if t > source_offset]
+            if before:
+                shifted.insert(0, (0.0, before[-1]))
+            face_track["keyframes"] = shifted
         if face_track:
             if face_track.get("face_coverage", 0.0) < 0.2 or not enable_face_tracking or is_streamer:
                 # Too few faces to steer the crop (keep the saliency fallback), or a
@@ -3908,11 +3949,19 @@ def render_clip_to_mp4(
     final_filter_complex = ";".join(filter_chains)
 
     # Video encoder (resolved from user choice: auto, nvenc, amf, qsv, cpu)
-    chosen_encoder_name, chosen_encoder_args = resolve_encoder(hardware_accel)
+    chosen_encoder_name, chosen_encoder_args = usable_encoder(*resolve_encoder(hardware_accel))
     v_codec_args = chosen_encoder_args
+
+    # Optional trim of the source (audio pause snapping): seek before decoding.
+    source_input_args: List[str] = []
+    if source_offset and source_offset > 0:
+        source_input_args += ["-ss", f"{float(source_offset):.3f}"]
+    if source_duration and source_duration > 0:
+        source_input_args += ["-t", f"{float(source_duration):.3f}"]
 
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        *source_input_args,
         "-i", str(video_path),
         *extra_input_args,
         "-filter_complex", final_filter_complex,
@@ -3956,10 +4005,14 @@ def render_clip_to_mp4(
         err_msg_initial = err_text[:250] if err_text else f"Timed out after {render_timeout}s"
         logger.warning(f"Hardware encoder ({chosen_encoder_name}) failed or timed out: {err_msg_initial}")
         # Automatic fallback to universal CPU encoding (libx264) if chosen hardware encoder fails
+        if chosen_encoder_name != "libx264" and is_hw_encoder_error(err_text):
+            logger.warning(f"Marking {chosen_encoder_name} as unavailable for the rest of this session.")
+            mark_hw_encoder_broken(chosen_encoder_name)
         if chosen_encoder_name != "libx264":
             logger.info(f"Retrying render with universal multi-threaded CPU encoder (libx264, timeout: {cpu_render_timeout}s)...")
             cpu_cmd = [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                *source_input_args,
                 "-i", str(video_path),
                 *extra_input_args,
                 "-filter_complex", final_filter_complex,
