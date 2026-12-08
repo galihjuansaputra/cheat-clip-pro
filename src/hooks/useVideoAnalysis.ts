@@ -346,9 +346,7 @@ export function useVideoAnalysis({
 
     // Cache check for YouTube
     if (sourceMode === 'youtube' && videoId) {
-      const effectiveCacheModel = apiProvider === 'openrouter' ? openRouterModel : selectedModel;
       const promptSuffix = customPrompt.trim() ? `_prompt_${customPrompt.trim().replace(/[^a-zA-Z0-9]/g, '_')}` : '' + (compileMode ? '_compile' : '');
-      const modelSuffix = `_prov_${apiProvider}_model_${effectiveCacheModel}`;
       const clipsSuffix = clipCountMode === 'auto' ? '_clips_auto' : `_clips_${targetClipCount}`;
       const langSuffix = subtitlesSource === 'youtube' ? `_lang_${transcriptLanguage}` : '';
       const cacheKey = `cheat_clip_cache_${videoId}_${durationPref}${modelSuffix}${clipsSuffix}${promptSuffix}${rangeSuffix}${manualSuffix}${langSuffix}_v2`;
@@ -547,9 +545,7 @@ export function useVideoAnalysis({
 
       if (resultData.video_id) {
         try {
-          const effectiveCacheModel = apiProvider === 'openrouter' ? openRouterModel : selectedModel;
           const promptSuffix = customPrompt.trim() ? `_prompt_${customPrompt.trim().replace(/[^a-zA-Z0-9]/g, '_')}` : '' + (compileMode ? '_compile' : '');
-          const modelSuffix = `_prov_${apiProvider}_model_${effectiveCacheModel}`;
           const clipsSuffix = clipCountMode === 'auto' ? '_clips_auto' : `_clips_${targetClipCount}`;
           const langSuffix = subtitlesSource === 'youtube' ? `_lang_${transcriptLanguage}` : '';
           const targetCacheKey = `cheat_clip_cache_${resultData.video_id}_${durationPref}${modelSuffix}${clipsSuffix}${promptSuffix}${rangeSuffix}${manualSuffix}${langSuffix}_v2`;
