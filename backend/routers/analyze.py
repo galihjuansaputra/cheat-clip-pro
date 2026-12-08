@@ -73,6 +73,7 @@ from backend.services.youtube_service import (
     fetch_video_metadata,
     get_supadata_keys,
     get_supadata_usage_data,
+    get_youtube_oembed_title,
 )
 from backend.utils.heatmap import get_average_heatmap_value
 from backend.utils.proxy import get_proxy_url
@@ -89,6 +90,44 @@ from backend.utils.text import (
     get_twitch_canonical_url,
     canonical_video_url,
 )
+
+
+async def _fetch_metadata_with_keepalive(
+    canonical_url: str,
+    proxy: Optional[str],
+    cookies: Optional[str],
+    stage: str,
+    detail_prefix: str,
+    message_prefix: str,
+    out_state: dict,
+    timeout_sec: int = 25,
+):
+    """Run fetch_video_metadata in a worker thread while streaming SSE keepalive events."""
+    task = asyncio.create_task(
+        asyncio.to_thread(fetch_video_metadata, canonical_url, proxy, cookies)
+    )
+    start_ts = asyncio.get_event_loop().time()
+    while not task.done():
+        done, _ = await asyncio.wait([task], timeout=1.5)
+        if not done:
+            elapsed = int(asyncio.get_event_loop().time() - start_ts)
+            if elapsed >= timeout_sec:
+                task.cancel()
+                out_state["timed_out"] = True
+                return
+            step_prog = min(90, 30 + elapsed * 3)
+            overall_prog = min(22, 8 + int(elapsed * 0.6))
+            yield _sse({
+                "step": 1,
+                "keepalive": True,
+                "step_progress": step_prog,
+                "overall_progress": overall_prog,
+                "stage": stage,
+                "detail": f"{detail_prefix} ({elapsed}s)...",
+                "elapsed": elapsed,
+                "message": f"{message_prefix} ({elapsed}s)...",
+            })
+    out_state["metadata"] = task.result()
 
 
 def _as_bool(value, default: bool = True) -> bool:
@@ -788,7 +827,23 @@ async def analyze_video(request: AnalyzeRequest):
             })
 
             try:
-                metadata = await asyncio.to_thread(fetch_video_metadata, canonical_url, request.proxy, request.cookies)
+                meta_state: dict = {}
+                async for sse_chunk in _fetch_metadata_with_keepalive(
+                    canonical_url,
+                    request.proxy,
+                    request.cookies,
+                    "Connecting to Twitch",
+                    f"Connecting to Twitch & fetching {'VOD' if tw_info['type'] == 'vod' else 'Clip'} metadata",
+                    "Connecting to Twitch — fetching video title and duration",
+                    meta_state,
+                    timeout_sec=25,
+                ):
+                    yield sse_chunk
+
+                if meta_state.get("timed_out"):
+                    raise TimeoutError("Connecting to Twitch timed out while fetching video metadata (25s).")
+
+                metadata = meta_state["metadata"]
                 title    = metadata["title"]
                 channel  = metadata.get("channel", "Twitch Streamer")
                 duration = metadata["duration"]
@@ -993,7 +1048,40 @@ async def analyze_video(request: AnalyzeRequest):
                 expected_video_lang = "en"
 
             try:
-                metadata = await asyncio.to_thread(fetch_video_metadata, canonical_url, request.proxy, request.cookies)
+                meta_state: dict = {}
+                async for sse_chunk in _fetch_metadata_with_keepalive(
+                    canonical_url,
+                    request.proxy,
+                    request.cookies,
+                    "Connecting to YouTube",
+                    "Connecting to YouTube & fetching video metadata",
+                    "Connecting to YouTube — fetching video title and duration",
+                    meta_state,
+                    timeout_sec=25,
+                ):
+                    yield sse_chunk
+
+                if meta_state.get("timed_out"):
+                    logger.warning(f"fetch_video_metadata timed out after 25s for {video_id}; falling back to oEmbed title.")
+                    fallback_title = None
+                    try:
+                        fallback_title = await asyncio.wait_for(
+                            asyncio.to_thread(get_youtube_oembed_title, video_id),
+                            timeout=6,
+                        )
+                    except Exception:
+                        pass
+                    metadata = {
+                        "title": fallback_title or f"YouTube Video ({video_id})",
+                        "channel": "",
+                        "duration": 0.0,
+                        "heatmap": [],
+                        "is_live": False,
+                        "live_status": "not_live",
+                        "audio_language": "",
+                    }
+                else:
+                    metadata = meta_state["metadata"]
                 title    = metadata["title"]
                 channel  = metadata.get("channel", "")
                 duration = metadata["duration"]

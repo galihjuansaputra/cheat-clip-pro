@@ -294,7 +294,9 @@ def fetch_video_metadata(url: str, custom_proxy: Optional[str] = None, cookies_c
                 'nocheckcertificate': True,
                 'proxy': attempt_proxy,
                 'socket_timeout': 10,
-                'extractor_args': {'youtube': {'player_client': ['android', 'ios', 'web_embedded', 'mweb', 'web']}}
+                'retries': 1,
+                'extractor_retries': 1,
+                'extractor_args': {'youtube': {'player_client': ['android', 'ios', 'web']}}
             }
             if eff_cookies:
                 ydl_opts['cookiefile'] = str(eff_cookies)
