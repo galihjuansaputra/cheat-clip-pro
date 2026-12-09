@@ -59,6 +59,17 @@ from backend.services.clip_boundaries import (
     order_by_quality,
     parse_compacted_lines,
 )
+from backend.services.scene_signals import (
+    TAG_LEGEND,
+    annotate_transcript,
+    apply_signal_scores,
+    detect_scene_cuts,
+    features_for_lines,
+    format_prompt_line,
+    heatmap_from_profile,
+    read_audio_profile,
+    signals_enabled,
+)
 from backend.services.gdrive_service import (
     download_google_drive_video,
     is_google_drive_url,
@@ -519,6 +530,21 @@ async def analyze_video(request: AnalyzeRequest):
         custom_model = (request.custom_model or os.environ.get("CUSTOM_OPENAI_MODEL") or "gpt-4o-mini").strip()
         is_mock = (gemini_key.lower() == "mock") if api_provider == "gemini" else False
 
+        # Audio/picture signals (see scene_signals): filled in wherever the media is on disk.
+        use_signals = signals_enabled()
+        audio_profile: List[float] = []
+        heatmap_from_audio = False
+        scene_cuts_task: Optional[asyncio.Task] = None
+
+        async def _load_audio_heatmap(media_path, dur: float) -> list:
+            """Loudness profile (kept for line signals) plus the 100-point heatmap derived from it."""
+            nonlocal audio_profile
+            if use_signals:
+                audio_profile = await asyncio.to_thread(read_audio_profile, media_path)
+                if audio_profile:
+                    return heatmap_from_profile(audio_profile, dur)
+            return await asyncio.to_thread(compute_audio_energy_heatmap, media_path, dur)
+
         if api_provider == "openrouter":
             if not openrouter_key:
                 yield _sse({"error": "OpenRouter API Key is required. Please enter it in AI Engine Settings.", "status": 400})
@@ -653,8 +679,12 @@ async def analyze_video(request: AnalyzeRequest):
                 "detail": "Analyzing audio energy envelope & speech intensity peaks...",
                 "message": "Computing audio engagement curve..."
             })
+            if use_signals:
+                # Runs alongside the audio analysis and transcription; awaited before the AI step.
+                scene_cuts_task = asyncio.create_task(asyncio.to_thread(detect_scene_cuts, uploaded_file_path))
             try:
-                heatmap = await asyncio.to_thread(compute_audio_energy_heatmap, uploaded_file_path, duration)
+                heatmap = await _load_audio_heatmap(uploaded_file_path, duration)
+                heatmap_from_audio = True
                 yield _sse({
                     "step": 2,
                     "step_progress": 100,
@@ -954,7 +984,8 @@ async def analyze_video(request: AnalyzeRequest):
 
                 # Compute acoustic energy heatmap from the audio track
                 try:
-                    heatmap = await asyncio.to_thread(compute_audio_energy_heatmap, audio_path, duration)
+                    heatmap = await _load_audio_heatmap(audio_path, duration)
+                    heatmap_from_audio = True
                 except Exception as e:
                     logger.warning(f"Twitch acoustic heatmap error: {e}")
                     heatmap = []
@@ -1394,9 +1425,16 @@ async def analyze_video(request: AnalyzeRequest):
 
                                 if (not heatmap or len(heatmap) == 0) and duration > 0.0:
                                     try:
-                                        heatmap = await asyncio.to_thread(compute_audio_energy_heatmap, audio_path, duration)
+                                        heatmap = await _load_audio_heatmap(audio_path, duration)
+                                        heatmap_from_audio = True
                                     except Exception as hm_err:
                                         logger.warning(f"Heatmap calculation from audio failed: {hm_err}")
+                                elif use_signals:
+                                    # Keep YouTube's retention heatmap; the loudness profile only feeds line signals.
+                                    try:
+                                        audio_profile = await asyncio.to_thread(read_audio_profile, audio_path)
+                                    except Exception as prof_err:
+                                        logger.warning(f"Audio profile from downloaded audio failed: {prof_err}")
 
                                 yield _sse({
                                     "step": 3,
@@ -1510,6 +1548,41 @@ async def analyze_video(request: AnalyzeRequest):
                 if line.get(key):
                     enriched_line[key] = line[key]
             enriched_transcript.append(enriched_line)
+
+        # Tag each line with what the audio/picture shows (laughter, loud peaks, new shots).
+        scene_cuts: List[float] = []
+        if scene_cuts_task is not None:
+            wait_start = asyncio.get_event_loop().time()
+            while not scene_cuts_task.done():
+                done, _ = await asyncio.wait([scene_cuts_task], timeout=1.5)
+                if done:
+                    break
+                waited = int(asyncio.get_event_loop().time() - wait_start)
+                if waited >= 45:
+                    logger.warning("Scene cut detection still running after 45s; continuing without it.")
+                    break
+                yield _sse({
+                    "step": 4,
+                    "keepalive": True,
+                    "step_progress": 5,
+                    "overall_progress": 71,
+                    "stage": "Scene Detection",
+                    "detail": f"Finding shot changes in the video ({waited}s)...",
+                    "message": f"Finding shot changes in the video ({waited}s)...",
+                })
+            if scene_cuts_task.done() and not scene_cuts_task.cancelled():
+                scene_cuts = scene_cuts_task.result() or []
+        signal_summary = annotate_transcript(
+            enriched_transcript,
+            profile=audio_profile,
+            cuts=scene_cuts,
+            set_engagement=heatmap_from_audio and bool(audio_profile),
+        ) if use_signals else {"has_any": False}
+        if use_signals:
+            logger.info(
+                f"Scene signals: audio={signal_summary['has_audio']} reactions={signal_summary['has_reactions']} "
+                f"cuts={len(scene_cuts)} tagged_lines={signal_summary['tagged_lines']}/{len(enriched_transcript)}"
+            )
 
         # ── Mock short-circuit ───────────────────────────────────────────────
         if is_mock:
@@ -1699,8 +1772,12 @@ async def analyze_video(request: AnalyzeRequest):
             line_number_of.setdefault(line_str, line_no)
         boundary_grace = min(8.0, max_target_duration * 0.15)
 
+        line_feats = features_for_lines(prompt_lines, enriched_transcript) if signal_summary.get("has_any") else []
+        line_tags = [f["tags"] for f in line_feats]
+        signal_note = f"- Moment tags: {TAG_LEGEND}\n" if any(line_tags) else ""
+
         def _guard_clips(clips: list) -> list:
-            return apply_boundary_guards(
+            guarded = apply_boundary_guards(
                 clips or [],
                 prompt_lines,
                 min_duration=min_target_duration,
@@ -1708,6 +1785,12 @@ async def analyze_video(request: AnalyzeRequest):
                 start_bound=start_bound,
                 end_bound=end_bound,
             )
+            return apply_signal_scores(guarded, line_feats, prompt_lines, signal_summary)
+
+        def _prompt_line(line_str: str) -> str:
+            line_no = line_number_of.get(line_str, -1)
+            tags = line_tags[line_no] if 0 <= line_no < len(line_tags) else ""
+            return format_prompt_line(line_no, line_str, tags)
 
         def _build_analysis_prompt(
             segment_lines: List[str],
@@ -1719,9 +1802,7 @@ async def analyze_video(request: AnalyzeRequest):
             is_continuation: bool = False,
             excluded_ranges: Optional[List[str]] = None,
         ) -> str:
-            seg_text = "\n".join(
-                f"#{line_number_of.get(line_str, -1)} {line_str}" for line_str in segment_lines
-            )
+            seg_text = "\n".join(_prompt_line(line_str) for line_str in segment_lines)
             if is_auto_clip_count and not is_continuation:
                 count_block = (
                     f"DYNAMIC AUTO CLIP COUNT & TOPIC CURATION RULES:\n"
@@ -1753,6 +1834,7 @@ async def analyze_video(request: AnalyzeRequest):
                 f"{channel_context}"
                 f"- Segment Range: {int(seg_start)}s to {int(seg_end)}s (Full video: {int(duration)}s) | Target clip length: {dur_range}\n"
                 f"- Heatmap: {heatmap_note}\n"
+                f"{signal_note}"
                 f"- DETECTED VIDEO SPOKEN LANGUAGE: {lang_name} (Code: '{lang_code}')\n\n"
                 f"================================================================================\n"
                 f"CRITICAL MANDATORY LANGUAGE RULE (ZERO TRANSLATION):\n"
@@ -1791,7 +1873,7 @@ async def analyze_video(request: AnalyzeRequest):
                 f"3. ENDING: end only after the final explanation, answer, reaction, or punchline has finished. Never end on a question that is answered in the next lines, on a short filler line ('Oke.', 'Jadi gini.', 'So.'), or right before a 'tapi/karena/makanya/but/because' continuation.\n"
                 f"4. NO BORING INTROS: never pick channel greetings or intros in the first 0:45 ('welcome back', 'halo semuanya', 'hari ini kita bahas', subscribe reminders) unless an explosive hook happens right there.\n"
                 f"5. Judge each clip honestly: set `standalone` to false if a stranger needs earlier parts of the video to follow it, and `story_complete` to false if it stops before the payoff. Fill `hook_opening` (why the first 3 seconds hook) and `payoff_closing` (how it lands).\n\n"
-                f"Transcript (#line start|end[|interest] text):\n---\n{seg_text}\n---\n\n"
+                f"Transcript (#line start|end[|interest] {'[tags] ' if signal_note else ''}text):\n---\n{seg_text}\n---\n\n"
                 f"Rules: pick clips by line number (#N) and copy their exact seconds; clips must start/end at sentence boundaries; do not overlap. "
                 f"{bottom_count_rule} "
                 f"Return clips sorted by virality_score desc."
