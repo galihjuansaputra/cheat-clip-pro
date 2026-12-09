@@ -1,5 +1,7 @@
 import { FFmpeg } from '@ffmpeg/ffmpeg';
 import { fetchFile, toBlobURL } from '@ffmpeg/util';
+import { encodeAudioDataToWav, mixClientAudioTracks, resolveMediaAssetUrl } from './clientAudioMixer';
+import { extractAudioData } from './webcodecsRenderer';
 
 let ffmpegInstance: FFmpeg | null = null;
 let isLoaded = false;
@@ -18,6 +20,24 @@ export interface ClientRenderOptions {
   facecamPosition?: string;
   faceBox?: { found?: boolean; cx: number; cy: number; w?: number; h?: number };
   cropXPercent?: number;
+  // Watermark
+  watermarkEnabled?: boolean;
+  watermarkType?: 'image' | 'text';
+  watermarkUrl?: string;
+  watermarkText?: string;
+  watermarkSize?: number;
+  watermarkOpacity?: number;
+  watermarkX?: number;
+  watermarkY?: number;
+  // Audio Mixing
+  originalAudioVolume?: number;
+  bgmEnabled?: boolean;
+  bgmUrl?: string;
+  bgmVolume?: number;
+  bgmStartOffset?: number;
+  hookSfxEnabled?: boolean;
+  hookSfxUrl?: string;
+  hookSfxVolume?: number;
   fileName?: string;
   onProgress?: (percent: number, stage: string) => void;
 }
@@ -89,6 +109,21 @@ export async function renderClipClientSide(options: ClientRenderOptions): Promis
     facecamPosition = 'auto',
     faceBox,
     cropXPercent,
+    watermarkEnabled = false,
+    watermarkType = 'image',
+    watermarkUrl,
+    watermarkSize = 20,
+    watermarkOpacity = 80,
+    watermarkX = 88,
+    watermarkY = 8,
+    originalAudioVolume = 100,
+    bgmEnabled = false,
+    bgmUrl,
+    bgmVolume = 25,
+    bgmStartOffset = 0,
+    hookSfxEnabled = false,
+    hookSfxUrl,
+    hookSfxVolume = 100,
     onProgress
   } = options;
 
@@ -260,20 +295,83 @@ export async function renderClipClientSide(options: ClientRenderOptions): Promis
   }
 
   const outputName = 'output.mp4';
-  const ffmpegArgs: string[] = ['-i', 'input.mp4'];
+  const ffmpegArgs: string[] = [];
 
   if (startTime > 0) {
-    ffmpegArgs.unshift('-ss', startTime.toFixed(2));
+    ffmpegArgs.push('-ss', startTime.toFixed(2));
   }
+  ffmpegArgs.push('-i', 'input.mp4');
   if (endTime && endTime > startTime) {
     ffmpegArgs.push('-t', (endTime - startTime).toFixed(2));
+  }
+
+  let nextInputIdx = 1;
+  let audioMapTarget = '0:a?';
+  let hasMixedAudioFile = false;
+  const needsCustomAudioMix =
+    (bgmEnabled && Boolean(bgmUrl)) ||
+    (hookSfxEnabled && Boolean(hookSfxUrl)) ||
+    Math.abs((originalAudioVolume ?? 100) - 100) >= 1;
+
+  if (needsCustomAudioMix) {
+    try {
+      const estDur = (endTime && endTime > startTime) ? (endTime - startTime) : 30;
+      const baseAudio = await extractAudioData(videoSourceUrl, startTime, estDur);
+      const mixed = await mixClientAudioTracks({
+        baseAudio,
+        duration: estDur,
+        originalAudioVolume,
+        bgmEnabled,
+        bgmUrl,
+        bgmVolume,
+        bgmStartOffset,
+        hookSfxEnabled,
+        hookSfxUrl,
+        hookSfxVolume,
+      });
+      if (mixed && mixed.channelData.length > 0 && mixed.channelData[0].length > 0) {
+        const wavBytes = encodeAudioDataToWav(mixed);
+        await ffmpeg.writeFile('mixed_audio.wav', wavBytes);
+        ffmpegArgs.push('-i', 'mixed_audio.wav');
+        audioMapTarget = `${nextInputIdx}:a`;
+        nextInputIdx++;
+        hasMixedAudioFile = true;
+      }
+    } catch (mixErr) {
+      console.warn('[FFmpeg-WASM] Client audio mix failed, falling back to original audio:', mixErr);
+    }
+  }
+
+  let hasWatermarkFile = false;
+  const resolvedWmUrl = (watermarkEnabled && watermarkType === 'image')
+    ? resolveMediaAssetUrl(watermarkUrl, 'watermark')
+    : undefined;
+  if (resolvedWmUrl) {
+    try {
+      const wmData = await fetchFile(resolvedWmUrl);
+      await ffmpeg.writeFile('watermark.png', wmData);
+      ffmpegArgs.push('-i', 'watermark.png');
+      const wmInputIdx = nextInputIdx;
+      nextInputIdx++;
+      hasWatermarkFile = true;
+
+      const wmWidth = Math.max(32, Math.round(targetWidth * (Math.max(5, Math.min(100, watermarkSize ?? 20)) / 100)));
+      const wmAlpha = Math.max(0.05, Math.min(1.0, (watermarkOpacity ?? 80) / 100)).toFixed(2);
+      const wmXRatio = ((watermarkX ?? 88) / 100).toFixed(3);
+      const wmYRatio = ((watermarkY ?? 8) / 100).toFixed(3);
+      filterStr = filterStr.replace(/\[v\]$/, '[v_base];') +
+        `[${wmInputIdx}:v]scale=${wmWidth}:-1,format=rgba,colorchannelmixer=aa=${wmAlpha}[wm];` +
+        `[v_base][wm]overlay=x=max(0\\,min(W-w\\,W*${wmXRatio}-w/2)):y=max(0\\,min(H-h\\,H*${wmYRatio}-h/2))[v]`;
+    } catch (wmErr) {
+      console.warn('[FFmpeg-WASM] Watermark load failed, continuing without watermark:', wmErr);
+    }
   }
 
   // Engage hardware threads automatically instead of locking to single thread
   ffmpegArgs.push(
     '-filter_complex', filterStr,
     '-map', '[v]',
-    '-map', '0:a?',
+    '-map', audioMapTarget,
     '-c:v', 'libx264',
     '-preset', 'ultrafast',
     '-threads', '0',
@@ -321,6 +419,8 @@ export async function renderClipClientSide(options: ClientRenderOptions): Promis
   try {
     await ffmpeg.deleteFile('input.mp4');
     await ffmpeg.deleteFile(outputName);
+    if (hasMixedAudioFile) await ffmpeg.deleteFile('mixed_audio.wav');
+    if (hasWatermarkFile) await ffmpeg.deleteFile('watermark.png');
   } catch {
     // Ignore cleanup
   }
