@@ -1156,6 +1156,7 @@ def download_clip_segment(
                 "--newline",
                 "--no-colors",
                 "--download-sections", f"*{t_start_fmt}-{t_end_fmt}",
+                "--force-keyframes-at-cuts",
                 "-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo+bestaudio/best",
                 "-N", "16",
                 "--concurrent-fragments", "16",
