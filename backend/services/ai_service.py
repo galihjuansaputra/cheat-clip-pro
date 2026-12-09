@@ -457,9 +457,13 @@ def synthesize_fallback_clips(
     selected_ranges: List[Tuple[float, float]] = []
 
     # Phase A: Prioritize genuine heatmap/audio peaks (engagement > 0)
-    has_peaks = any(float(l.get("engagement") or 0.0) > 0.0 for l in enriched_transcript)
+    # A line's `moment` (laughter, loud peak, ... from scene_signals) counts on top of its engagement.
+    def _line_interest(l: Dict[str, Any]) -> float:
+        return float(l.get("engagement") or 0.0) + 0.5 * float(l.get("moment") or 0.0)
+
+    has_peaks = any(_line_interest(l) > 0.0 for l in enriched_transcript)
     if has_peaks:
-        sorted_lines = sorted(enriched_transcript, key=lambda l: float(l.get("engagement") or 0.0), reverse=True)
+        sorted_lines = sorted(enriched_transcript, key=_line_interest, reverse=True)
         for l in sorted_lines:
             if len(selected_ranges) >= desired_count:
                 break
