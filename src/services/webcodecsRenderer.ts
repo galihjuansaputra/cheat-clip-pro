@@ -3,6 +3,7 @@ import { CAPTION_STYLE_CONFIG, applyLetterCase, getFontWeightForFamily, getFontF
 import type { CaptionChunk } from './captionUtils';
 import type { CaptionStyle, SubtitlePositionMode } from '../types';
 import { detectFaceClientSide } from '../utils/clientFaceDetector';
+import { mixClientAudioTracks, resolveMediaAssetUrl } from './clientAudioMixer';
 
 export interface WebCodecsRenderOptions {
   videoSourceUrl: string;
@@ -42,6 +43,15 @@ export interface WebCodecsRenderOptions {
   watermarkOpacity?: number;
   watermarkX?: number;
   watermarkY?: number;
+  // Audio Mixing (Original Volume, BGM, Hook SFX)
+  originalAudioVolume?: number;
+  bgmEnabled?: boolean;
+  bgmUrl?: string;
+  bgmVolume?: number;
+  bgmStartOffset?: number;
+  hookSfxEnabled?: boolean;
+  hookSfxUrl?: string;
+  hookSfxVolume?: number;
   // General
   fileName?: string;
   onProgress?: (percent: number, stage: string, meta?: { frameIndex?: number; totalFrames?: number; fps?: number; etaSec?: number }) => void;
@@ -433,7 +443,7 @@ async function normalizeAudioBuffer(
  * 2. Client-side WASM FFmpeg extraction (for local blob: URLs or offline)
  * 3. Direct Web Audio API decodeAudioData fallback
  */
-async function extractAudioData(
+export async function extractAudioData(
   videoSourceUrl: string,
   startTime: number,
   duration: number
@@ -568,6 +578,14 @@ export async function renderClipWebCodecs(options: WebCodecsRenderOptions): Prom
     watermarkOpacity = 80,
     watermarkX = 88,
     watermarkY = 8,
+    originalAudioVolume = 100,
+    bgmEnabled = false,
+    bgmUrl,
+    bgmVolume = 25,
+    bgmStartOffset = 0,
+    hookSfxEnabled = false,
+    hookSfxUrl,
+    hookSfxVolume = 100,
     onProgress
   } = options;
 
@@ -661,22 +679,23 @@ export async function renderClipWebCodecs(options: WebCodecsRenderOptions): Prom
 
   // Preload watermark image if enabled
   let loadedWatermarkImg: HTMLImageElement | null = null;
-  if (watermarkEnabled && watermarkType === 'image' && watermarkUrl) {
+  const resolvedWatermarkUrl = resolveMediaAssetUrl(watermarkUrl, 'watermark');
+  if (watermarkEnabled && watermarkType === 'image' && resolvedWatermarkUrl) {
     try {
       loadedWatermarkImg = await new Promise<HTMLImageElement>((resolve, reject) => {
         const img = new Image();
         img.crossOrigin = 'anonymous';
         img.onload = () => resolve(img);
         img.onerror = () => reject(new Error('Failed to load watermark image'));
-        img.src = watermarkUrl;
+        img.src = resolvedWatermarkUrl;
       });
     } catch (wmErr) {
       console.warn('Could not load watermark image for WebCodecs render:', wmErr);
     }
   }
 
-  const duration = (endTime && endTime > startTime) ? (endTime - startTime) : (video.duration - startTime);
-  const totalDuration = Math.max(1, duration);
+  const rawDuration = (endTime && endTime > startTime) ? (endTime - startTime) : (video.duration - startTime);
+  const totalDuration = Math.max(1, Math.min(rawDuration, Math.max(1, video.duration - startTime)));
 
   // 3. Resolve facecam coordinates (client-side AI detection or preset)
   let effectiveFaceBox = faceBox;
@@ -726,7 +745,19 @@ export async function renderClipWebCodecs(options: WebCodecsRenderOptions): Prom
   const audioBitrate = 192000;
 
   if (hasAudioEncoder) {
-    audioData = await extractAudioData(videoSourceUrl, startTime, totalDuration);
+    const baseAudio = await extractAudioData(videoSourceUrl, startTime, totalDuration);
+    audioData = await mixClientAudioTracks({
+      baseAudio,
+      duration: totalDuration,
+      originalAudioVolume,
+      bgmEnabled,
+      bgmUrl,
+      bgmVolume,
+      bgmStartOffset,
+      hookSfxEnabled,
+      hookSfxUrl,
+      hookSfxVolume,
+    });
     if (audioData && audioData.channelData.length > 0 && audioData.channelData[0].length > 0) {
       try {
         const aacConfig = {
@@ -813,18 +844,31 @@ export async function renderClipWebCodecs(options: WebCodecsRenderOptions): Prom
   };
 
   try {
-    const support = await (window as any).VideoEncoder.isConfigSupported(encoderConfig);
-    if (support.supported) {
+    const candidateConfigs = [
+      encoderConfig,
+      { ...encoderConfig, codec: 'avc1.42001f' },
+      { ...encoderConfig, hardwareAcceleration: 'prefer-software' as const },
+      { ...encoderConfig, codec: 'avc1.42001f', hardwareAcceleration: 'prefer-software' as const },
+    ];
+    let configured = false;
+    for (const cfg of candidateConfigs) {
+      const support = await (window as any).VideoEncoder.isConfigSupported(cfg);
+      if (support?.supported) {
+        videoEncoder.configure(cfg);
+        configured = true;
+        break;
+      }
+    }
+    if (!configured) {
       videoEncoder.configure(encoderConfig);
-    } else {
-      videoEncoder.configure({
-        ...encoderConfig,
-        codec: 'avc1.42001f', // Baseline profile
-      });
     }
   } catch (err) {
-    console.warn('[WebCodecs GPU] Config check warning, proceeding with config:', err);
-    videoEncoder.configure(encoderConfig);
+    console.warn('[WebCodecs GPU] Config check warning, proceeding with software fallback config:', err);
+    videoEncoder.configure({
+      ...encoderConfig,
+      codec: 'avc1.42001f',
+      hardwareAcceleration: 'prefer-software' as const,
+    });
   }
 
   // 7. Setup AudioEncoder and encode all audio packets if audio is present
@@ -928,10 +972,10 @@ export async function renderClipWebCodecs(options: WebCodecsRenderOptions): Prom
     bgCtx.filter = 'blur(6px)';
   }
 
-  // Frame stepping helper with safety timeout & hardware decode readiness
+  // Frame stepping helper with safety timeout & decode readiness
   const seekTo = (time: number): Promise<void> => {
     return new Promise((resolve) => {
-      if (Math.abs(video.currentTime - time) < 0.005) {
+      if (Math.abs(video.currentTime - time) < 0.002 && video.readyState >= 2) {
         resolve();
         return;
       }
@@ -948,16 +992,12 @@ export async function renderClipWebCodecs(options: WebCodecsRenderOptions): Prom
       };
 
       const onSeeked = () => {
-        if (typeof (video as any).requestVideoFrameCallback === 'function') {
-          (video as any).requestVideoFrameCallback(() => finish());
-        } else {
-          finish();
-        }
+        requestAnimationFrame(() => finish());
       };
 
       video.addEventListener('seeked', onSeeked, { once: true });
       video.addEventListener('error', finish, { once: true });
-      timer = setTimeout(finish, 500);
+      timer = setTimeout(finish, 2500);
       video.currentTime = time;
     });
   };
@@ -1227,7 +1267,7 @@ export async function renderClipWebCodecs(options: WebCodecsRenderOptions): Prom
     }
 
     frameIndex++;
-    currentSec += frameIntervalSec;
+    currentSec = startTime + frameIndex * frameIntervalSec;
 
     if (frameIndex % 5 === 0) {
       const pct = Math.min(95, 20 + Math.round((frameIndex / totalFrames) * 75));
