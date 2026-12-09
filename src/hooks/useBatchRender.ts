@@ -141,12 +141,13 @@ export function useBatchRender({
 
     setIsLaunchingRender(true);
 
-    const isClientMode = !isMobileDevice() && (
-      settings.renderEngine === 'client' ||
-      settings.hardwareAccel === 'browser_wasm' ||
-      settings.hardwareAccel === 'client_gpu' ||
-      (sourceMode === 'upload' && Boolean(uploadedVideoFile))
-    );
+    const isClientMode = !isMobileDevice() &&
+      settings.renderMode !== 'merged' && (
+        settings.renderEngine === 'client' ||
+        settings.hardwareAccel === 'browser_wasm' ||
+        settings.hardwareAccel === 'client_gpu' ||
+        (sourceMode === 'upload' && Boolean(uploadedVideoFile))
+      );
 
     if (isClientMode) {
       try {
@@ -372,8 +373,10 @@ export function useBatchRender({
 
           // Step 1: Slice clip segment from master source (instant local trim)
           let rawSourceUrl = '';
+          let isPreTrimmed = false;
           if (sourceMode === 'upload' && uploadedVideoFile) {
             rawSourceUrl = URL.createObjectURL(uploadedVideoFile);
+            isPreTrimmed = false;
             setBatchProgress(prev => {
               if (!prev) return prev;
               return {
@@ -391,6 +394,7 @@ export function useBatchRender({
             });
           } else if (result.source_type === 'upload' || result.video_id?.startsWith('upload_') || result.video_id?.startsWith('gdrive_')) {
             rawSourceUrl = `/api/video/${result.video_id}`;
+            isPreTrimmed = false;
             setBatchProgress(prev => {
               if (!prev) return prev;
               return {
@@ -407,6 +411,7 @@ export function useBatchRender({
               };
             });
           } else {
+            isPreTrimmed = true;
             const rawReq = await fetch('/api/download-raw-clip', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -515,10 +520,64 @@ export function useBatchRender({
           // Step 3: Render in client browser via GPU Hardware Encoder (WebCodecs) or WASM
           let blob: Blob;
           const useWebCodecsGpu = (settings.hardwareAccel === 'client_gpu' || (!settings.hardwareAccel && isWebCodecsGpuSupported())) && isWebCodecsGpuSupported();
+          const clipTitle = (clip as any).formatted_title || settings.titleText || (clip.title_suggestion || clip.title);
+          const sharedClientAudioAndWatermark = {
+            watermarkEnabled: settings.watermarkEnabled,
+            watermarkType: settings.watermarkType,
+            watermarkUrl: settings.watermarkUrl || settings.watermarkFilePath || undefined,
+            watermarkText: settings.watermarkText,
+            watermarkSize: settings.watermarkSize,
+            watermarkOpacity: settings.watermarkOpacity,
+            watermarkX: settings.watermarkX,
+            watermarkY: settings.watermarkY,
+            originalAudioVolume: settings.originalAudioVolume,
+            bgmEnabled: settings.bgmEnabled,
+            bgmUrl: settings.bgmFilePath || undefined,
+            bgmVolume: settings.bgmVolume,
+            bgmStartOffset: settings.bgmStartOffset,
+            hookSfxEnabled: settings.hookSfxEnabled,
+            hookSfxUrl: settings.hookSfxFilePath || undefined,
+            hookSfxVolume: settings.hookSfxVolume,
+          };
+          const renderWasmFallback = () => renderClipClientSide({
+            videoSourceUrl: rawSourceUrl,
+            startTime: isPreTrimmed ? 0 : clip.start_time,
+            endTime: isPreTrimmed ? undefined : clip.end_time,
+            aspectRatio: settings.aspectRatio as any,
+            backgroundStyle: settings.backgroundStyle as any,
+            streamerPreset: settings.streamerPreset === 'dual_face' ? 'none' : settings.streamerPreset,
+            facecamPosition: settings.facecamPosition || 'auto',
+            faceBox: settings.faceBox,
+            cropXPercent: settings.cropXPercent,
+            titleText: clipTitle,
+            ...sharedClientAudioAndWatermark,
+            fileName: `${filename}.mp4`,
+            onProgress: (pct, stage) => {
+              const subPct = Math.max(1, Math.min(100, Math.round(pct)));
+              const clipOverallPct = Math.min(95, Math.round(25 + (subPct / 100) * 70));
+              setBatchProgress(prev => {
+                if (!prev) return prev;
+                return {
+                  ...prev,
+                  clips: prev.clips.map((c, idx) => idx === i ? {
+                    ...c,
+                    status: 'rendering',
+                    progress_percent: clipOverallPct,
+                    current_step: 3,
+                    total_steps: 4,
+                    step_key: 'rendering_gpu',
+                    step_name: 'Render WASM',
+                    step_progress: subPct,
+                    step_detail: stage,
+                    error_message: stage
+                  } : c)
+                };
+              });
+            }
+          });
 
           if (useWebCodecsGpu) {
             try {
-              const isPreTrimmed = !(sourceMode === 'upload' && uploadedVideoFile);
               const clipChunks = buildCaptionChunksForClip(
                 result.transcript,
                 clip.start_time,
@@ -533,7 +592,7 @@ export function useBatchRender({
                 clipTimeOffset: isPreTrimmed ? clip.start_time : 0,
                 aspectRatio: settings.aspectRatio as any,
                 backgroundStyle: settings.backgroundStyle as any,
-                titleText: (clip as any).formatted_title || settings.titleText || (clip.title_suggestion || clip.title),
+                titleText: clipTitle,
                 titleYPercent: settings.titleYPercent,
                 titleFont: settings.titleFont,
                 titleDuration: settings.titleDuration,
@@ -552,14 +611,7 @@ export function useBatchRender({
                 facecamPosition: settings.facecamPosition || 'auto',
                 faceBox: settings.faceBox,
                 cropXPercent: settings.cropXPercent,
-                watermarkEnabled: settings.watermarkEnabled,
-                watermarkType: settings.watermarkType,
-                watermarkUrl: settings.watermarkUrl || settings.watermarkFilePath || undefined,
-                watermarkText: settings.watermarkText,
-                watermarkSize: settings.watermarkSize,
-                watermarkOpacity: settings.watermarkOpacity,
-                watermarkX: settings.watermarkX,
-                watermarkY: settings.watermarkY,
+                ...sharedClientAudioAndWatermark,
                 fileName: `${filename}.mp4`,
                 onProgress: (pct, stage, meta) => {
                   const subPct = Math.max(1, Math.min(100, Math.round(pct)));
@@ -588,79 +640,10 @@ export function useBatchRender({
               });
             } catch (gpuErr) {
               console.warn('[Client GPU] WebCodecs hardware render failed, fallback to WASM engine:', gpuErr);
-              // Graceful fallback to WASM engine
-              blob = await renderClipClientSide({
-                videoSourceUrl: rawSourceUrl,
-                startTime: (sourceMode === 'upload' && uploadedVideoFile) ? clip.start_time : undefined,
-                endTime: (sourceMode === 'upload' && uploadedVideoFile) ? clip.end_time : undefined,
-                aspectRatio: settings.aspectRatio as any,
-                backgroundStyle: settings.backgroundStyle as any,
-                streamerPreset: settings.streamerPreset === 'dual_face' ? 'none' : settings.streamerPreset,
-                facecamPosition: settings.facecamPosition || 'auto',
-                faceBox: settings.faceBox,
-                cropXPercent: settings.cropXPercent,
-                titleText: (clip as any).formatted_title || settings.titleText || (clip.title_suggestion || clip.title),
-                fileName: `${filename}.mp4`,
-                onProgress: (pct, stage) => {
-                  const subPct = Math.max(1, Math.min(100, Math.round(pct)));
-                  const clipOverallPct = Math.min(95, Math.round(25 + (subPct / 100) * 70));
-                  setBatchProgress(prev => {
-                    if (!prev) return prev;
-                    return {
-                      ...prev,
-                      clips: prev.clips.map((c, idx) => idx === i ? {
-                        ...c,
-                        status: 'rendering',
-                        progress_percent: clipOverallPct,
-                        current_step: 3,
-                        total_steps: 4,
-                        step_key: 'rendering_gpu',
-                        step_name: 'Render WASM',
-                        step_progress: subPct,
-                        step_detail: stage,
-                        error_message: stage
-                      } : c)
-                    };
-                  });
-                }
-              });
+              blob = await renderWasmFallback();
             }
           } else {
-            blob = await renderClipClientSide({
-              videoSourceUrl: rawSourceUrl,
-              startTime: (sourceMode === 'upload' && uploadedVideoFile) ? clip.start_time : undefined,
-              endTime: (sourceMode === 'upload' && uploadedVideoFile) ? clip.end_time : undefined,
-              aspectRatio: settings.aspectRatio as any,
-              backgroundStyle: settings.backgroundStyle as any,
-              streamerPreset: settings.streamerPreset === 'dual_face' ? 'none' : settings.streamerPreset,
-              facecamPosition: settings.facecamPosition || 'auto',
-              faceBox: settings.faceBox,
-              cropXPercent: settings.cropXPercent,
-              titleText: (clip as any).formatted_title || settings.titleText || (clip.title_suggestion || clip.title),
-              fileName: `${filename}.mp4`,
-              onProgress: (pct, stage) => {
-                const subPct = Math.max(1, Math.min(100, Math.round(pct)));
-                const clipOverallPct = Math.min(95, Math.round(25 + (subPct / 100) * 70));
-                setBatchProgress(prev => {
-                  if (!prev) return prev;
-                  return {
-                    ...prev,
-                    clips: prev.clips.map((c, idx) => idx === i ? {
-                      ...c,
-                      status: 'rendering',
-                      progress_percent: clipOverallPct,
-                      current_step: 3,
-                      total_steps: 4,
-                      step_key: 'rendering_gpu',
-                      step_name: 'Render WASM',
-                      step_progress: subPct,
-                      step_detail: stage,
-                      error_message: stage
-                    } : c)
-                  };
-                });
-              }
-            });
+            blob = await renderWasmFallback();
           }
 
           // Step 4: Finalize container & Trigger automatic download
