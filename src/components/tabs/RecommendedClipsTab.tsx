@@ -16,7 +16,8 @@ import {
   X,
   Trash2,
   Scissors,
-  Layers
+  Layers,
+  Loader2
 } from 'lucide-react';
 import { HeatmapTimeline } from '../HeatmapTimeline';
 import { useLanguage } from '../../locales';
@@ -705,14 +706,14 @@ export const RecommendedClipsTab: React.FC<RecommendedClipsTabProps> = ({
                   {/* Master Progress Bar */}
                   <div style={{ marginBottom: '2rem', padding: '0.85rem 1rem', background: 'rgba(255, 255, 255, 0.02)', borderRadius: 0, border: '1px solid rgba(255, 255, 255, 0.05)' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.45rem' }}>
-                      <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '0.05em' }}><span className="pipeline-live-dot" aria-hidden="true" />
                         {t.loading.pipelineCompletion}
                       </span>
                       <span style={{ fontSize: '0.88rem', fontWeight: 700, color: 'var(--primary)', fontVariantNumeric: 'tabular-nums' }}>
                         {overallProgress}%
                       </span>
                     </div>
-                    <div style={{ height: '7px', background: 'rgba(255, 255, 255, 0.05)', borderRadius: 0, overflow: 'hidden' }}>
+                    <div className="pipeline-master-bar-track" style={{ height: '7px', background: 'rgba(255, 255, 255, 0.05)', borderRadius: 0, overflow: 'hidden' }}>
                       <div
                         style={{
                           height: '100%',
@@ -876,8 +877,8 @@ export const RecommendedClipsTab: React.FC<RecommendedClipsTabProps> = ({
                     </div>
                   </div>
 
-                  <div style={{ marginTop: '1.75rem', textAlign: 'center', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
-                    <span className="pulsing-text">[SYS] {loadingDetails}</span>
+                  <div style={{ marginTop: '1.75rem', display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '0.5rem', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                    <Loader2 size={14} className="pipeline-sys-spinner" aria-hidden="true" /><span className="pulsing-text">[SYS] {loadingDetails}</span>
                   </div>
 
                   {/* Cancel button & Yellow Warning row */}

@@ -296,10 +296,68 @@
 }
 
 .step-mini-bar-fill {
+  position: relative;
   height: 100%;
   background: linear-gradient(90deg, var(--primary) 0%, var(--secondary) 100%);
   border-radius: 0;
   transition: width 0.4s ease;
+  overflow: hidden;
+}
+
+.step-item.active .step-mini-bar-fill::after,
+.pipeline-master-bar-track > div::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.45) 50%,
+    transparent 100%
+  );
+  animation: pipelineShimmer 1.6s linear infinite;
+}
+
+.pipeline-master-bar-track > div {
+  position: relative;
+  overflow: hidden;
+}
+
+.pipeline-live-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  background: var(--primary);
+  box-shadow: 0 0 8px var(--primary);
+  animation: liveDotPulse 1.2s ease-in-out infinite;
+  flex-shrink: 0;
+}
+
+.pipeline-sys-spinner {
+  display: inline-block;
+  color: var(--primary);
+  animation: spin 1.1s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes pipelineShimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes liveDotPulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.75);
+  }
 }
 
 .step-item.completed .step-mini-bar-fill {
