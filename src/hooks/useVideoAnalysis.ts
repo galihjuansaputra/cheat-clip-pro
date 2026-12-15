@@ -492,6 +492,7 @@ export function useVideoAnalysis({
             low.includes('networkerror') ||
             low.includes('load failed') ||
             low.includes('error reading response body') ||
+            low.includes('error in input stream') ||
             low.includes('incomplete chunked')
           ) {
             throw new Error(
@@ -647,6 +648,7 @@ export function useVideoAnalysis({
           msgLower.includes('networkerror') ||
           msgLower.includes('network error') ||
           msgLower.includes('load failed') ||
+          msgLower.includes('error in input stream') ||
           msg.includes('502') ||
           msg.includes('503') ||
           msg.includes('504') ||

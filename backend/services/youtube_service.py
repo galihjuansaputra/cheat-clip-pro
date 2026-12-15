@@ -224,10 +224,15 @@ def get_youtube_oembed_title(video_id_or_url: str) -> Optional[str]:
     if not video_id:
         return None
     
+    oembed_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    }
+
     # 1. Try direct HTTP GET to oEmbed endpoint
     try:
         resp = requests.get(
             f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json",
+            headers=oembed_headers,
             timeout=5
         )
         if resp.status_code == 200:
@@ -298,6 +303,9 @@ def fetch_video_metadata(url: str, custom_proxy: Optional[str] = None, cookies_c
                 'extractor_retries': 1,
                 'extractor_args': {'youtube': {'player_client': ['android', 'ios', 'web']}}
             }
+            if not attempt_proxy:
+                # Force IPv4 on direct connections to avoid 10-25s IPv6 hangs in Docker/VPS environments
+                ydl_opts['source_address'] = '0.0.0.0'
             if eff_cookies:
                 ydl_opts['cookiefile'] = str(eff_cookies)
 
