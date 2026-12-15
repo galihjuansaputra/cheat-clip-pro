@@ -17,6 +17,8 @@ export default defineConfig({
       '/api': {
         target: `http://127.0.0.1:${BACKEND_PORT}`,
         changeOrigin: true,
+        timeout: 0,
+        proxyTimeout: 0,
         configure: (proxy) => {
           proxy.on('error', (_err, _req, res: any) => {
             if (res && !res.headersSent && typeof res.writeHead === 'function') {

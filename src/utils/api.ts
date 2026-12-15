@@ -43,6 +43,9 @@ export async function resilientFetch(
         );
       }
     } catch (err: any) {
+      if (err?.name === 'AbortError' || fetchInit.signal?.aborted) {
+        throw err;
+      }
       lastError = err;
       if (!silent) {
         console.warn(

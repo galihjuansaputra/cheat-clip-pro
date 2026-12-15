@@ -451,6 +451,25 @@ export function useVideoAnalysis({
         }),
       });
 
+      if (!response.ok) {
+        let serverMsg = `Server error (${response.status})`;
+        try {
+          const contentType = response.headers.get('content-type') || '';
+          if (contentType.includes('application/json')) {
+            const errJson = await response.json();
+            serverMsg = errJson?.error || errJson?.detail || errJson?.message || serverMsg;
+          } else {
+            const errText = (await response.text()).trim();
+            if (errText && !errText.startsWith('<')) {
+              serverMsg = errText.slice(0, 300);
+            }
+          }
+        } catch {
+          // ignore body parse failure on error response
+        }
+        throw new Error(serverMsg);
+      }
+
       if (!response.body) throw new Error('No response stream from server.');
 
       const reader = response.body.getReader();
@@ -459,7 +478,31 @@ export function useVideoAnalysis({
       let streamDone = false;
 
       while (!streamDone) {
-        const { done, value } = await reader.read();
+        let readResult: ReadableStreamReadResult<Uint8Array>;
+        try {
+          readResult = await reader.read();
+        } catch (streamErr: unknown) {
+          const errObj = streamErr as { name?: string; message?: string } | null;
+          if (errObj?.name === 'AbortError') throw streamErr;
+          const rawMsg = String(errObj?.message || streamErr || '').trim();
+          const low = rawMsg.toLowerCase();
+          if (
+            low === 'network error' ||
+            low.includes('network error') ||
+            low.includes('networkerror') ||
+            low.includes('load failed') ||
+            low.includes('error reading response body') ||
+            low.includes('incomplete chunked')
+          ) {
+            throw new Error(
+              '[STREAM] Connection to the server was interrupted during analysis. ' +
+              'Please keep your browser active with a stable network connection and ensure the backend server stays running, then click Try Again.',
+              { cause: streamErr }
+            );
+          }
+          throw streamErr;
+        }
+        const { done, value } = readResult;
         if (done) break;
 
         buffer += decoder.decode(value, { stream: true });
@@ -596,13 +639,21 @@ export function useVideoAnalysis({
         return;
       }
       const msg = String(err?.message || '');
+      const msgLower = msg.toLowerCase();
       if (
-        msg.includes('Failed to fetch') ||
-        msg.includes('NetworkError') ||
-        msg.includes('503') ||
-        msg.includes('ECONNREFUSED') ||
-        msg.includes('server on port') ||
-        msg.includes('not running')
+        !msg.startsWith('[STREAM]') &&
+        (
+          msgLower.includes('failed to fetch') ||
+          msgLower.includes('networkerror') ||
+          msgLower.includes('network error') ||
+          msgLower.includes('load failed') ||
+          msg.includes('502') ||
+          msg.includes('503') ||
+          msg.includes('504') ||
+          msg.includes('ECONNREFUSED') ||
+          msg.includes('server on port') ||
+          msg.includes('not running')
+        )
       ) {
         setError(
           '[CONN] Backend API Server is unreachable.\n' +

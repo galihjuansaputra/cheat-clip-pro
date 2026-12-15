@@ -2623,8 +2623,44 @@ async def analyze_video(request: AnalyzeRequest):
 
         yield _sse({"done": True, "result": final_result.model_dump()})
 
+    async def _with_sse_keepalive(inner_gen, interval: float = 5.0):
+        """Relay SSE chunks from inner_gen while emitting periodic keepalives and catching unhandled errors."""
+        queue: asyncio.Queue = asyncio.Queue()
+        _SENTINEL = object()
+
+        async def _producer():
+            try:
+                async for item in inner_gen:
+                    await queue.put(item)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("Unhandled error in analyze_video SSE stream")
+                await queue.put(_sse({"error": f"Analysis error: {str(exc)}", "status": 500}))
+            finally:
+                await queue.put(_SENTINEL)
+
+        producer_task = asyncio.create_task(_producer())
+        try:
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=interval)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                if item is _SENTINEL:
+                    break
+                yield item
+        finally:
+            if not producer_task.done():
+                producer_task.cancel()
+                try:
+                    await producer_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+
     return StreamingResponse(
-        stream(),
+        _with_sse_keepalive(stream()),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
