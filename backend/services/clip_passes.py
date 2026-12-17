@@ -25,7 +25,7 @@ Pick up to {limit} clips that will perform best as standalone short-form videos,
 - Prefer genuine reactions, humor, tension, surprising facts, strong opinions and vivid stories over dull explanations.
 - Avoid picking two clips that make the same point unless nothing better exists.
 - Drop clips that open on a greeting/intro or end mid-thought.
-{focus_rule}{language_rule}
+{signal_rule}{focus_rule}{language_rule}
 
 Answer with JSON only: {{"selected": [{{"id": <candidate id>, "score": <0-100>}}]}}
 
@@ -61,10 +61,11 @@ def build_rank_prompt(
     language_name: str = "",
 ) -> str:
     candidates = []
+    any_signals = False
     for i, c in enumerate(clips):
         first = c.get("start_line", -1)
         last = c.get("end_line", -1)
-        candidates.append({
+        cand = {
             "id": i,
             "start": round(float(c.get("start_time", 0.0)), 1),
             "seconds": round(float(c.get("end_time", 0.0)) - float(c.get("start_time", 0.0)), 1),
@@ -73,11 +74,22 @@ def build_rank_prompt(
             "opening": _line_text(lines, first if isinstance(first, int) else -1),
             "closing": _line_text(lines, last if isinstance(last, int) else -1),
             "flags": c.get("quality_flags") or [],
-        })
+        }
+        if c.get("signals"):
+            cand["signals"] = c["signals"]
+            any_signals = True
+        candidates.append(cand)
+    signal_rule = (
+        "- `signals` counts real moments heard/seen in the clip (L laughter, A applause/cheering, "
+        "R scream/gasp, P loud peak, S sudden energy jump, C new shot). Prefer clips with real "
+        "moments over calm talk with none; `flat_moment` means quiet talk with no moment.\n"
+        if any_signals else ""
+    )
     focus_rule = f"- The user wants clips about: \"{focus}\". Prefer candidates that match it.\n" if focus else ""
     language_rule = f"- Keep any text you write in {language_name}.\n" if language_name else ""
     return RANK_PROMPT.format(
         limit=limit,
+        signal_rule=signal_rule,
         focus_rule=focus_rule,
         language_rule=language_rule,
         candidates=json.dumps(candidates, ensure_ascii=False, indent=0),
