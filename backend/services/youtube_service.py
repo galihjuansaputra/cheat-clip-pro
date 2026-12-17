@@ -580,12 +580,16 @@ def fetch_transcript_ytdlp(
             'nocheckcertificate': True,
             'proxy': proxy,
             'socket_timeout': 10,
+            'retries': 1,
+            'extractor_retries': 1,
             'extractor_args': {
                 'youtube': {
                     'player_client': ['web', 'mweb', 'android', 'ios'] if eff_cookies else ['android', 'ios', 'web_embedded', 'mweb', 'web']
                 }
             }
         }
+        if not proxy:
+            ydl_opts['source_address'] = '0.0.0.0'
         if eff_cookies:
             ydl_opts['cookiefile'] = str(eff_cookies)
 
@@ -685,7 +689,11 @@ def _fetch_json3_with_subtitle_writer(
             'no_warnings': True,
             'proxy': proxy,
             'socket_timeout': 10,
+            'retries': 1,
+            'extractor_retries': 1,
         }
+        if not proxy:
+            opts['source_address'] = '0.0.0.0'
         if eff_cookies:
             opts['cookiefile'] = str(eff_cookies)
         try:
@@ -789,6 +797,8 @@ def download_youtube_audio_file(
                 'retries': 3,
                 'extractor_args': {'youtube': {'player_client': clients}}
             }
+            if not (proxy or get_proxy_url()):
+                ydl_opts['source_address'] = '0.0.0.0'
             if eff_cookies:
                 ydl_opts['cookiefile'] = str(eff_cookies)
 
@@ -812,7 +822,8 @@ def fetch_transcript(
     custom_proxy: Optional[str] = None,
     on_progress: Optional[Callable[[str, str, int], None]] = None,
     cookies_content: Optional[str] = None,
-    expected_language: Optional[str] = None
+    expected_language: Optional[str] = None,
+    total_timeout: float = 45.0,
 ) -> List[dict]:
     """Retrieves subtitles using a comprehensive multi-tier fallback pipeline:
       Tier 1: Supadata API (if keys configured) — cloud residential rotation
@@ -837,6 +848,10 @@ def fetch_transcript(
     proxy_url = custom_proxy or get_proxy_url()
     proxy_cfg = get_youtube_transcript_proxy_config(custom_proxy)
     attempt_history: List[str] = []
+    deadline = time.monotonic() + total_timeout
+
+    def _remaining_budget() -> float:
+        return deadline - time.monotonic()
 
     # ── Tier 1: Supadata API (if keys configured) ─────────────────────────────
     if keys:
@@ -892,39 +907,45 @@ def fetch_transcript(
             attempt_history.append(f"Tier 2 (Proxy Python API setup): {type(init_err).__name__} ({init_err})")
 
         # ── Tier 3: YouTubeTranscriptApi CLI Subprocess with Proxy ───────────────
-        notify("Tier 3/7: Proxy CLI Subprocess", "Trying Method 3/7: Isolated CLI subprocess via proxy...", 60)
-        try:
-            cli_data = fetch_transcript_cli(
-                video_id,
-                priority_langs=priority_langs,
-                proxy_url=proxy_url,
-                custom_proxy=custom_proxy,
-                timeout=20,
-                expected_language=expected_language
-            )
-            if cli_data:
-                logger.info(f"[Tier 3] Transcript fetched via proxy CLI subprocess: {len(cli_data)} lines")
-                return cli_data
-        except Exception as cli_err:
-            attempt_history.append(f"Tier 3 (Proxy CLI Subprocess): {type(cli_err).__name__} ({str(cli_err)[:150]})")
+        if _remaining_budget() <= 5.0:
+            attempt_history.append("Tier 3-4 (Proxy CLI/yt-dlp): Skipped (time budget exceeded)")
+        else:
+            notify("Tier 3/7: Proxy CLI Subprocess", "Trying Method 3/7: Isolated CLI subprocess via proxy...", 60)
+            try:
+                cli_data = fetch_transcript_cli(
+                    video_id,
+                    priority_langs=priority_langs,
+                    proxy_url=proxy_url,
+                    custom_proxy=custom_proxy,
+                    timeout=min(20, max(5, int(_remaining_budget()))),
+                    expected_language=expected_language
+                )
+                if cli_data:
+                    logger.info(f"[Tier 3] Transcript fetched via proxy CLI subprocess: {len(cli_data)} lines")
+                    return cli_data
+            except Exception as cli_err:
+                attempt_history.append(f"Tier 3 (Proxy CLI Subprocess): {type(cli_err).__name__} ({str(cli_err)[:150]})")
 
         # ── Tier 4: yt-dlp Native Extraction with Proxy ──────────────────────────
-        notify("Tier 4/7: Proxy yt-dlp Native", "Trying Method 4/7: yt-dlp native caption extraction via proxy...", 70)
-        try:
-            ytdlp_proxy_data = fetch_transcript_ytdlp(
-                video_id,
-                proxy=proxy_url,
-                cookies_content=cookies_content,
-                expected_language=expected_language
-            )
-            if ytdlp_proxy_data:
-                res = normalize_transcript(ytdlp_proxy_data)
-                if res:
-                    logger.info(f"[Tier 4] Transcript fetched via proxy yt-dlp: {len(res)} lines")
-                    return res
-            attempt_history.append("Tier 4 (Proxy yt-dlp): No subtitle streams found or extraction empty")
-        except Exception as ytdlp_err:
-            attempt_history.append(f"Tier 4 (Proxy yt-dlp): {type(ytdlp_err).__name__} ({str(ytdlp_err)[:150]})")
+        if _remaining_budget() <= 5.0:
+            attempt_history.append("Tier 4 (Proxy yt-dlp): Skipped (time budget exceeded)")
+        else:
+            notify("Tier 4/7: Proxy yt-dlp Native", "Trying Method 4/7: yt-dlp native caption extraction via proxy...", 70)
+            try:
+                ytdlp_proxy_data = fetch_transcript_ytdlp(
+                    video_id,
+                    proxy=proxy_url,
+                    cookies_content=cookies_content,
+                    expected_language=expected_language
+                )
+                if ytdlp_proxy_data:
+                    res = normalize_transcript(ytdlp_proxy_data)
+                    if res:
+                        logger.info(f"[Tier 4] Transcript fetched via proxy yt-dlp: {len(res)} lines")
+                        return res
+                attempt_history.append("Tier 4 (Proxy yt-dlp): No subtitle streams found or extraction empty")
+            except Exception as ytdlp_err:
+                attempt_history.append(f"Tier 4 (Proxy yt-dlp): {type(ytdlp_err).__name__} ({str(ytdlp_err)[:150]})")
 
     else:
         attempt_history.append("Tier 2-4 (Proxy Fallbacks): No proxy configured in .env (WEBSHARE_PROXY, WEBSHARE_USERNAME, or PROXY_URL)")
@@ -966,42 +987,48 @@ def fetch_transcript(
         attempt_history.append(f"Tier 5 (Direct Python API setup): {type(api_err).__name__} ({str(api_err)[:150]})")
 
     # ── Tier 6: Direct YouTubeTranscriptApi CLI Subprocess ────────────────────
-    notify("Tier 6/7: Direct CLI Subprocess", "Trying Method 6/7: Direct isolated CLI subprocess...", 88)
-    try:
-        direct_cli_data = fetch_transcript_cli(
-            video_id,
-            priority_langs=priority_langs,
-            proxy_url=None,
-            timeout=15,
-            expected_language=expected_language
-        )
-        if direct_cli_data:
-            logger.info(f"[Tier 6] Transcript fetched via direct CLI subprocess: {len(direct_cli_data)} lines")
-            return direct_cli_data
-    except Exception as cli_err:
-        attempt_history.append(f"Tier 6 (Direct CLI Subprocess): {type(cli_err).__name__} ({str(cli_err)[:150]})")
+    if _remaining_budget() <= 3.0:
+        attempt_history.append("Tier 6 (Direct CLI Subprocess): Skipped (time budget exceeded)")
+    else:
+        notify("Tier 6/7: Direct CLI Subprocess", "Trying Method 6/7: Direct isolated CLI subprocess...", 88)
+        try:
+            direct_cli_data = fetch_transcript_cli(
+                video_id,
+                priority_langs=priority_langs,
+                proxy_url=None,
+                timeout=min(15, max(5, int(_remaining_budget()))),
+                expected_language=expected_language
+            )
+            if direct_cli_data:
+                logger.info(f"[Tier 6] Transcript fetched via direct CLI subprocess: {len(direct_cli_data)} lines")
+                return direct_cli_data
+        except Exception as cli_err:
+            attempt_history.append(f"Tier 6 (Direct CLI Subprocess): {type(cli_err).__name__} ({str(cli_err)[:150]})")
 
     # ── Tier 7: Direct yt-dlp Native Extraction ──────────────────────────────
-    notify("Tier 7/7: Direct yt-dlp Native", "Trying Method 7/7: Direct yt-dlp native caption extraction...", 94)
-    try:
-        direct_ytdlp_data = fetch_transcript_ytdlp(
-            video_id,
-            proxy=None,
-            cookies_content=cookies_content,
-            expected_language=expected_language
-        )
-        if direct_ytdlp_data:
-            res = normalize_transcript(direct_ytdlp_data)
-            if res:
-                check = validate_transcript_language(res, expected_video_lang=expected_language)
-                if check['is_supported'] and not check['mismatch_detected']:
-                    logger.info(f"[Tier 7] Transcript fetched via direct yt-dlp ({check['name']}): {len(res)} lines")
+    if _remaining_budget() <= 3.0:
+        attempt_history.append("Tier 7 (Direct yt-dlp): Skipped (time budget exceeded)")
+    else:
+        notify("Tier 7/7: Direct yt-dlp Native", "Trying Method 7/7: Direct yt-dlp native caption extraction...", 94)
+        try:
+            direct_ytdlp_data = fetch_transcript_ytdlp(
+                video_id,
+                proxy=None,
+                cookies_content=cookies_content,
+                expected_language=expected_language
+            )
+            if direct_ytdlp_data:
+                res = normalize_transcript(direct_ytdlp_data)
+                if res:
+                    check = validate_transcript_language(res, expected_video_lang=expected_language)
+                    if check['is_supported'] and not check['mismatch_detected']:
+                        logger.info(f"[Tier 7] Transcript fetched via direct yt-dlp ({check['name']}): {len(res)} lines")
+                        return res
+                    logger.info(f"[Tier 7] Transcript fetched via direct yt-dlp: {len(res)} lines")
                     return res
-                logger.info(f"[Tier 7] Transcript fetched via direct yt-dlp: {len(res)} lines")
-                return res
-        attempt_history.append("Tier 7 (Direct yt-dlp): No subtitle streams found")
-    except Exception as ytdlp_err:
-        attempt_history.append(f"Tier 7 (Direct yt-dlp): {type(ytdlp_err).__name__} ({str(ytdlp_err)[:150]})")
+            attempt_history.append("Tier 7 (Direct yt-dlp): No subtitle streams found")
+        except Exception as ytdlp_err:
+            attempt_history.append(f"Tier 7 (Direct yt-dlp): {type(ytdlp_err).__name__} ({str(ytdlp_err)[:150]})")
 
     # ── All Tiers Exhausted: Construct Comprehensive Diagnostic Error ─────────
     combined_history = " ".join(attempt_history)

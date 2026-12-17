@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
@@ -92,6 +93,9 @@ from backend.utils.text import (
 )
 
 
+_YT_IO_EXECUTOR = ThreadPoolExecutor(max_workers=24, thread_name_prefix="yt-io")
+
+
 async def _fetch_metadata_with_keepalive(
     canonical_url: str,
     proxy: Optional[str],
@@ -103,8 +107,9 @@ async def _fetch_metadata_with_keepalive(
     timeout_sec: int = 25,
 ):
     """Run fetch_video_metadata in a worker thread while streaming SSE keepalive events."""
-    task = asyncio.create_task(
-        asyncio.to_thread(fetch_video_metadata, canonical_url, proxy, cookies)
+    loop = asyncio.get_running_loop()
+    task = asyncio.ensure_future(
+        loop.run_in_executor(_YT_IO_EXECUTOR, fetch_video_metadata, canonical_url, proxy, cookies)
     )
     start_ts = asyncio.get_event_loop().time()
     while not task.done():
@@ -128,6 +133,73 @@ async def _fetch_metadata_with_keepalive(
                 "message": f"{message_prefix} ({elapsed}s)...",
             })
     out_state["metadata"] = task.result()
+
+
+async def _run_step3_task_with_timeout(
+    fn,
+    args: tuple,
+    progress_queue: asyncio.Queue,
+    out_state: dict,
+    timeout_sec: float,
+    timeout_message: str,
+    initial_stage: str,
+    initial_detail: str,
+    initial_step_pct: int,
+    initial_overall_pct: int,
+    heartbeat_interval: float = 2.0,
+):
+    """Run a blocking Step 3 task in the dedicated I/O pool with SSE heartbeats and a hard timeout."""
+    loop = asyncio.get_running_loop()
+    task = asyncio.ensure_future(loop.run_in_executor(_YT_IO_EXECUTOR, fn, *args))
+    start_ts = loop.time()
+    last_emit_ts = start_ts
+    last_evt = {
+        "step": 3,
+        "step_progress": initial_step_pct,
+        "overall_progress": initial_overall_pct,
+        "stage": initial_stage,
+        "detail": initial_detail,
+        "message": initial_detail,
+    }
+
+    while not task.done():
+        try:
+            evt = await asyncio.wait_for(progress_queue.get(), timeout=0.2)
+            last_evt = {
+                "step_progress": evt.get("step_progress", last_evt["step_progress"]),
+                "overall_progress": evt.get("overall_progress", last_evt["overall_progress"]),
+                "stage": evt.get("stage", last_evt["stage"]),
+                "detail": evt.get("detail", last_evt["detail"]),
+            }
+            last_emit_ts = loop.time()
+            yield _sse(evt)
+        except asyncio.TimeoutError:
+            now = loop.time()
+            elapsed = int(now - start_ts)
+            if elapsed >= timeout_sec:
+                task.cancel()
+                out_state["error"] = TimeoutError(timeout_message)
+                return
+            if now - last_emit_ts >= heartbeat_interval:
+                last_emit_ts = now
+                base_detail = str(last_evt["detail"]).rstrip(".")
+                yield _sse({
+                    "step": 3,
+                    "keepalive": True,
+                    "step_progress": last_evt["step_progress"],
+                    "overall_progress": last_evt["overall_progress"],
+                    "stage": last_evt["stage"],
+                    "detail": f"{base_detail} ({elapsed}s)...",
+                    "message": f"{base_detail} ({elapsed}s)...",
+                })
+
+    while not progress_queue.empty():
+        yield _sse(progress_queue.get_nowait())
+
+    try:
+        out_state["result"] = await task
+    except Exception as exc:
+        out_state["error"] = exc
 
 
 def _as_bool(value, default: bool = True) -> bool:
@@ -1219,21 +1291,25 @@ async def analyze_video(request: AnalyzeRequest):
                 })
 
                 try:
-                    task = asyncio.create_task(
-                        asyncio.to_thread(fetch_transcript, video_id, request.proxy, progress_callback, request.cookies, expected_video_lang)
-                    )
+                    transcript_state: dict = {}
+                    async for sse_chunk in _run_step3_task_with_timeout(
+                        fetch_transcript,
+                        (video_id, request.proxy, progress_callback, request.cookies, expected_video_lang),
+                        progress_queue,
+                        transcript_state,
+                        timeout_sec=50.0,
+                        timeout_message=f"Subtitle extraction timed out after 50s for {video_id}",
+                        initial_stage="Fetching Subtitles",
+                        initial_detail="Initializing multi-tier subtitle extraction pipeline...",
+                        initial_step_pct=25,
+                        initial_overall_pct=55,
+                    ):
+                        yield sse_chunk
 
-                    while not task.done():
-                        try:
-                            evt = await asyncio.wait_for(progress_queue.get(), timeout=0.2)
-                            yield _sse(evt)
-                        except asyncio.TimeoutError:
-                            pass
+                    if transcript_state.get("error"):
+                        raise transcript_state["error"]
 
-                    while not progress_queue.empty():
-                        yield _sse(progress_queue.get_nowait())
-
-                    transcript_lines = await task
+                    transcript_lines = transcript_state.get("result") or []
                     # Validate that fetched transcript is strictly ID or EN and matches authentic spoken audio
                     val = validate_transcript_language(transcript_lines, expected_video_lang=expected_video_lang, title=title)
                     if not val['is_supported'] or val['mismatch_detected']:
@@ -1306,19 +1382,25 @@ async def analyze_video(request: AnalyzeRequest):
                                     "message": detail
                                 })
 
-                            audio_dl_task = asyncio.create_task(
-                                asyncio.to_thread(download_youtube_audio_file, video_id, None, request.proxy, request.cookies, audio_dl_progress)
-                            )
-                            while not audio_dl_task.done():
-                                try:
-                                    evt = await asyncio.wait_for(whisper_audio_queue.get(), timeout=0.2)
-                                    yield _sse(evt)
-                                except asyncio.TimeoutError:
-                                    pass
-                            while not whisper_audio_queue.empty():
-                                yield _sse(whisper_audio_queue.get_nowait())
+                            audio_dl_state: dict = {}
+                            async for sse_chunk in _run_step3_task_with_timeout(
+                                download_youtube_audio_file,
+                                (video_id, None, request.proxy, request.cookies, audio_dl_progress),
+                                whisper_audio_queue,
+                                audio_dl_state,
+                                timeout_sec=120.0,
+                                timeout_message=f"Audio download for Whisper timed out after 120s for {video_id}",
+                                initial_stage="AI Speech Fallback",
+                                initial_detail="Downloading audio track for Whisper AI...",
+                                initial_step_pct=35,
+                                initial_overall_pct=56,
+                            ):
+                                yield sse_chunk
 
-                            audio_path = await audio_dl_task
+                            if audio_dl_state.get("error"):
+                                raise audio_dl_state["error"]
+
+                            audio_path = audio_dl_state.get("result")
                         except Exception as dl_err:
                             logger.warning(f"Audio download for Whisper failed: {dl_err}")
 
